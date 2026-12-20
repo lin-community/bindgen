@@ -1,8 +1,8 @@
 [package]
 name = "bindgen"
-version = "0.1.2"
+version = "0.1.3"
 entry = "src"
-lin = ">=0.18.0"
+lin = ">=0.19.1"
 description = "Pure-Lin C header to std.ffi binding generator supporting static and dynamic FFI modes via built-in C parser or Clang AST JSON."
 description_zh = "纯 Lin 实现的 C 头文件到 std.ffi 绑定生成器，支持内置 C 解析器与 Clang AST JSON 双前端及静态/动态双输出模式。"
 license = "Apache-2.0"
