@@ -63,40 +63,112 @@ fun FormatU64Hex(u: U64) -> String {
 	sb.Build()
 }
 
-/// Builds a map from raw C type names (records, named enums, typedefs) to emitted Lin type names.
+/// Allocates a unique Lin identifier based on `base`, appending `_2`, `_3`, ... on collisions.
+fun AllocUniqueName(emitted: Map[String, Bool], base: String) -> String {
+	if !emitted.Has(base) {
+		emitted.Set(base, true)
+		return base
+	}
+	var n: I64 = 2
+	for true {
+		let cand = base + "_" + I64ToString(n)
+		if !emitted.Has(cand) {
+			emitted.Set(cand, true)
+			return cand
+		}
+		n += 1
+	}
+	base
+}
+
+/// Allocates a unique identifier avoiding both `emitted` and `reserved` names.
+fun AllocUniqueNameAvoiding(emitted: Map[String, Bool], reserved: Map[String, Bool], base: String) -> String {
+	if !emitted.Has(base) && !reserved.Has(base) {
+		emitted.Set(base, true)
+		return base
+	}
+	var n: I64 = 2
+	for true {
+		let cand = base + "_" + I64ToString(n)
+		if !emitted.Has(cand) && !reserved.Has(cand) {
+			emitted.Set(cand, true)
+			return cand
+		}
+		n += 1
+	}
+	base
+}
+
+/// Returns true when a record should be emitted: user-visible records honor prefix filters,
+/// while synthetic anonymous nested records are always kept so enclosing layouts stay intact.
+fun ShouldIncludeRecordName(name: String, cfg: BindgenConfig) -> Bool {
+	if name.StartsWith("__anon_") { return true }
+	ShouldInclude(name, cfg)
+}
+
+/// Builds a map from raw C type names (records, named enums, typedefs) to unique emitted Lin type names.
 pub fun BuildKnownTypeMap(ir: HeaderIr, cfg: BindgenConfig) -> Map[String, String] {
 	let known: Map[String, String] = [:]
+	let used: Map[String, Bool] = [:]
+	if cfg.mode == .Dynamic {
+		used.Set("LoadError", true)
+		used.Set("Api", true)
+		used.Set("ERR_LIBRARY_NOT_FOUND", true)
+		used.Set("ERR_SYMBOL_NOT_FOUND", true)
+	}
 	for rec in ir.records {
 		if rec.name.Len() == 0 { continue }
-		if !ShouldInclude(rec.name, cfg) { continue }
-		known.Set(rec.name, RenameType(rec.name, cfg))
+		if !ShouldIncludeRecordName(rec.name, cfg) { continue }
+		if known.Has(rec.name) { continue }
+		let linName = AllocUniqueName(used, RenameType(rec.name, cfg))
+		known.Set(rec.name, linName)
 	}
 	for en in ir.enums {
 		if en.name.Len() == 0 { continue }
 		if !ShouldInclude(en.name, cfg) { continue }
-		if !known.Has(en.name) {
-			known.Set(en.name, RenameType(en.name, cfg))
-		}
+		if known.Has(en.name) { continue }
+		let linName = AllocUniqueName(used, RenameType(en.name, cfg))
+		known.Set(en.name, linName)
 	}
 	for td in ir.typedefs {
 		if td.name.Len() == 0 { continue }
 		if !ShouldInclude(td.name, cfg) { continue }
-		if !known.Has(td.name) {
-			known.Set(td.name, RenameType(td.name, cfg))
-		}
+		if known.Has(td.name) { continue }
+		let linName = AllocUniqueName(used, RenameType(td.name, cfg))
+		known.Set(td.name, linName)
 	}
 	known
 }
 
 /// Emits constants, enum constants, type aliases, opaque handles, structs, and unions into `sb`.
+/// Colliding renamed identifiers are deterministically disambiguated instead of silently dropped.
 pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, knownTypes: Map[String, String], emittedNames: Map[String, Bool]) {
+	let reservedTypes: Map[String, Bool] = [:]
+	for rec in ir.records {
+		if rec.name.Len() > 0 && ShouldIncludeRecordName(rec.name, cfg) {
+			reservedTypes.Set(knownTypes.GetOr(rec.name, RenameType(rec.name, cfg)), true)
+		}
+	}
+	for en in ir.enums {
+		if en.name.Len() > 0 && ShouldInclude(en.name, cfg) {
+			reservedTypes.Set(knownTypes.GetOr(en.name, RenameType(en.name, cfg)), true)
+		}
+	}
+	for td in ir.typedefs {
+		if td.name.Len() > 0 && ShouldInclude(td.name, cfg) {
+			reservedTypes.Set(knownTypes.GetOr(td.name, RenameType(td.name, cfg)), true)
+		}
+	}
+	let seenConstRaw: Map[String, Bool] = [:]
+	let seenEnumRaw: Map[String, Bool] = [:]
+
 	// 1. #define constants
 	var wroteConsts = false
 	for c in ir.consts {
 		if c.name.Len() == 0 || !ShouldInclude(c.name, cfg) { continue }
-		let linName = RenameConst(c.name, cfg)
-		if emittedNames.Has(linName) { continue }
-		emittedNames.Set(linName, true)
+		if seenConstRaw.Has(c.name) { continue }
+		seenConstRaw.Set(c.name, true)
+		let linName = AllocUniqueNameAvoiding(emittedNames, reservedTypes, RenameConst(c.name, cfg))
 		match c.value {
 			.Int(v) => {
 				let ty = ConstIntType(v, c.isUnsigned, c.isU64)
@@ -127,7 +199,7 @@ pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, kno
 	for en in ir.enums {
 		var wroteEnumBlock = false
 		if en.name.Len() > 0 && ShouldInclude(en.name, cfg) {
-			let linName = RenameType(en.name, cfg)
+			let linName = knownTypes.GetOr(en.name, RenameType(en.name, cfg))
 			if !emittedNames.Has(linName) {
 				emittedNames.Set(linName, true)
 				sb.Append("pub type ")
@@ -138,9 +210,10 @@ pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, kno
 		}
 		for item in en.items {
 			if item.name.Len() == 0 || !ShouldInclude(item.name, cfg) { continue }
-			let itemName = RenameConst(item.name, cfg)
-			if emittedNames.Has(itemName) { continue }
-			emittedNames.Set(itemName, true)
+			let rawKey = en.name + "::" + item.name
+			if seenEnumRaw.Has(rawKey) { continue }
+			seenEnumRaw.Set(rawKey, true)
+			let itemName = AllocUniqueNameAvoiding(emittedNames, reservedTypes, RenameConst(item.name, cfg))
 			let ty = ConstIntType(item.value, false, false)
 			sb.Append("pub const ")
 			sb.Append(itemName)
@@ -158,8 +231,8 @@ pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, kno
 
 	// 3. Structs, Unions, and Opaque handles
 	for rec in ir.records {
-		if rec.name.Len() == 0 || !ShouldInclude(rec.name, cfg) { continue }
-		let linName = RenameType(rec.name, cfg)
+		if rec.name.Len() == 0 || !ShouldIncludeRecordName(rec.name, cfg) { continue }
+		let linName = knownTypes.GetOr(rec.name, RenameType(rec.name, cfg))
 		if emittedNames.Has(linName) { continue }
 		emittedNames.Set(linName, true)
 
@@ -182,9 +255,10 @@ pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, kno
 		for f in rec.fields {
 			var fName = RenameField(f.name, cfg)
 			if usedFields.Has(fName) {
-				fName = fName + "_" + I64ToString(fi)
+				fName = AllocUniqueName(usedFields, fName)
+			} else {
+				usedFields.Set(fName, true)
 			}
-			usedFields.Set(fName, true)
 			let fTy = MapValueCType(*f.ty, knownTypes)
 			sb.Append("\tpub ")
 			sb.Append(fName)
@@ -200,7 +274,7 @@ pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, kno
 	var wroteTypedefs = false
 	for td in ir.typedefs {
 		if td.name.Len() == 0 || !ShouldInclude(td.name, cfg) { continue }
-		let linName = RenameType(td.name, cfg)
+		let linName = knownTypes.GetOr(td.name, RenameType(td.name, cfg))
 		if emittedNames.Has(linName) { continue }
 		let targetStr = MapCType(*td.target, false, knownTypes)
 		// Avoid self-alias cycle (`pub type Foo = Foo`)
@@ -250,11 +324,12 @@ pub fun GenerateStatic(ir: HeaderIr, cfg: BindgenConfig) -> String {
 	let body = StringBuilder.New()
 	EmitSharedDecls(body, ir, cfg, knownTypes, emittedNames)
 
+	let emittedCFuncs: Map[String, Bool] = [:]
 	for fn in ir.funcs {
 		if fn.name.Len() == 0 || !ShouldInclude(fn.name, cfg) { continue }
-		let linName = RenameFunc(fn.name, cfg)
-		if emittedNames.Has(linName) { continue }
-		emittedNames.Set(linName, true)
+		if emittedCFuncs.Has(fn.name) { continue }
+		emittedCFuncs.Set(fn.name, true)
+		let linName = AllocUniqueName(emittedNames, RenameFunc(fn.name, cfg))
 
 		body.Append("@Extern(\"")
 		body.Append(EscapeLinString(fn.name))

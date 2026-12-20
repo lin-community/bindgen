@@ -3,6 +3,41 @@
 import std.process
 import std.strings
 
+fun ParseJsonHex4(src: String, start: I64) -> ?I64 {
+	if start < 0 || start + 4 > src.Len() { return .None }
+	var v: I64 = 0
+	var i = start
+	for i < start + 4 {
+		let h = HexDigitVal(src.ByteAt(i))
+		if h < 0 { return .None }
+		v = v * 16 + h
+		i += 1
+	}
+	.Some(v)
+}
+
+fun AppendUtf8Codepoint(sb: StringBuilder, cpIn: I64) {
+	var cp = cpIn
+	if cp < 0 || cp > 0x10FFFF || cp >= 0xD800 && cp <= 0xDFFF {
+		cp = 0xFFFD
+	}
+	if cp < 0x80 {
+		sb.AppendByte(cp as U8)
+	} else if cp < 0x800 {
+		sb.AppendByte((0xC0 | cp >> 6) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	} else if cp < 0x10000 {
+		sb.AppendByte((0xE0 | cp >> 12) as U8)
+		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	} else {
+		sb.AppendByte((0xF0 | cp >> 18) as U8)
+		sb.AppendByte((0x80 | cp >> 12 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	}
+}
+
 // --- Minimal Full-Featured JSON Parser (supports floats, exponents, and Unicode escapes) ---
 
 struct AstJsonEntry {
@@ -150,15 +185,38 @@ def AstJsonParser {
 					sb.AppendByte(b'/')
 					self.pos += 1
 				} else if esc == b'u' && self.pos + 4 < n {
-					// Skip 4 hex digits; emit ASCII if < 0x80 else '?'
-					let hex = self.src.Slice(self.pos + 1, self.pos + 5)
-					let code = ParseCIntLiteral("0x" + hex) ?? 63
-					if code >= 0 && code < 128 {
-						sb.AppendByte(code as U8)
-					} else {
-						sb.AppendByte(b'?')
+					match ParseJsonHex4(self.src, self.pos + 1) {
+						.Some(cu) => {
+							self.pos += 5
+							var cp = cu
+							if cu >= 0xD800 && cu <= 0xDBFF {
+								if self.pos + 5 < n && self.src.ByteAt(self.pos) == b'\\' && self.src.ByteAt(self.pos + 1) == b'u' {
+									match ParseJsonHex4(self.src, self.pos + 2) {
+										.Some(lo) => {
+											if lo >= 0xDC00 && lo <= 0xDFFF {
+												cp = 0x10000 + (cu - 0xD800 << 10) + (lo - 0xDC00)
+												self.pos += 6
+											} else {
+												cp = 0xFFFD
+											}
+										}
+										.None => {
+											cp = 0xFFFD
+										}
+									}
+								} else {
+									cp = 0xFFFD
+								}
+							} else if cu >= 0xDC00 && cu <= 0xDFFF {
+								cp = 0xFFFD
+							}
+							AppendUtf8Codepoint(sb, cp)
+						}
+						.None => {
+							sb.AppendByte(b'?')
+							self.pos += 1
+						}
 					}
-					self.pos += 5
 				} else {
 					sb.AppendByte(esc)
 					self.pos += 1
@@ -430,8 +488,13 @@ def ClangAstWalker {
 				return
 			}
 			let fields: List[CField] = []
+			var hasBitfields = false
 			for child in JsonGetArr(node, "inner") {
 				if JsonGetStr(child, "kind") == "FieldDecl" {
+					if JsonGetBool(child, "isBitfield") || JsonGet(child, "bitWidth") != .None {
+						hasBitfields = true
+						continue
+					}
 					let fName = JsonGetStr(child, "name")
 					let qType = match JsonGet(child, "type") {
 						.Some(tObj) => JsonGetStr(tObj, "qualType")
@@ -445,7 +508,7 @@ def ClangAstWalker {
 			self.RegisterRecord(CRecord{
 				name: name
 				isUnion: isUnion
-				isOpaque: false
+				isOpaque: hasBitfields
 				fields: fields
 			})
 			return
@@ -539,6 +602,7 @@ pub fun ParseClangAstJson(jsonText: String) -> HeaderIr ! BindgenError {
 	if p.err.Len() > 0 { return .Err(BindgenError.New("clang-json", p.err)) }
 	var walker = ClangAstWalker{ ir: HeaderIr.New(); recordIndex: [:] }
 	walker.WalkNode(root)
+	PropagateOpaqueRecords(walker.ir)
 	.Ok(walker.ir)
 }
 

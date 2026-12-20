@@ -251,6 +251,7 @@ pub fun MapCType(ty: CType, isReturn: Bool, knownTypes: Map[String, String]) -> 
 		.UIntPtr => "USize"
 		.Float => "F32"
 		.Double => "F64"
+		.LongDouble => "ffi.CVoid"
 		.Pointer(inner) => {
 			let innerTy = *inner
 			match innerTy {
@@ -319,4 +320,25 @@ pub fun MapValueCType(ty: CType, knownTypes: Map[String, String]) -> String {
 	let mapped = MapCType(ty, false, knownTypes)
 	if mapped == "ffi.CVoid" { return "?*ffi.CVoid" }
 	mapped
+}
+
+/// Returns a non-empty label if `ty` contains a C type that bindgen cannot safely map to a Lin ABI type.
+pub fun UnsupportedTypeReason(ty: CType) -> String {
+	match ty {
+		.LongDouble => "long double"
+		.Pointer(inner) => UnsupportedTypeReason(*inner)
+		.Array(elem, _) => UnsupportedTypeReason(*elem)
+		.FuncPtr(ret, params) => {
+			let r = UnsupportedTypeReason(*ret)
+			if r != "" { return r }
+			var i: I64 = 0
+			for i < params.Len() {
+				let pr = UnsupportedTypeReason(*params[i])
+				if pr != "" { return pr }
+				i += 1
+			}
+			""
+		}
+		_ => ""
+	}
 }

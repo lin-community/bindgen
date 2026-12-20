@@ -36,10 +36,10 @@ fun HexDigitVal(b: U8) -> I64 {
 }
 
 /// Parses a C integer literal (decimal, hex `0x`, binary `0b`, octal `0...`) ignoring U/L suffixes.
-fun ParseCIntLiteral(raw: String) -> ?I64 {
+/// Returns `.None` when the literal's magnitude exceeds `U64` max or the syntax is invalid.
+pub fun ParseCIntLiteral(raw: String) -> ?I64 {
 	let s = raw.Trim()
 	if s.Len() == 0 { return .None }
-	// Strip trailing U/u/L/l suffixes
 	var end = s.Len()
 	for end > 0 {
 		let c = s.ByteAt(end - 1)
@@ -51,66 +51,53 @@ fun ParseCIntLiteral(raw: String) -> ?I64 {
 	}
 	if end == 0 { return .None }
 	let core = s.Slice(0, end)
-	if core.Len() >= 2 && core.ByteAt(0) == b'0' && (core.ByteAt(1) == b'x' || core.ByteAt(1) == b'X') {
-		if core.Len() == 2 { return .None }
-		var acc: U64 = 0
-		var i: I64 = 2
-		for i < core.Len() {
-			let b = core.ByteAt(i)
-			if b == b'\'' {
-				i += 1
-				continue
-			}
-			let d = HexDigitVal(b)
-			if d < 0 { return .None }
-			acc = acc << 4 | d as U64
-			i += 1
-		}
-		return .Some(acc as I64)
-	}
-	if core.Len() >= 2 && core.ByteAt(0) == b'0' && (core.ByteAt(1) == b'b' || core.ByteAt(1) == b'B') {
-		if core.Len() == 2 { return .None }
-		var acc: U64 = 0
-		var i: I64 = 2
-		for i < core.Len() {
-			let b = core.ByteAt(i)
-			if b == b'\'' {
-				i += 1
-				continue
-			}
-			if b != b'0' && b != b'1' { return .None }
-			acc = acc << 1 | (b - b'0') as U64
-			i += 1
-		}
-		return .Some(acc as I64)
-	}
-	if core.Len() >= 2 && core.ByteAt(0) == b'0' {
-		var acc: U64 = 0
-		var i: I64 = 1
-		for i < core.Len() {
-			let b = core.ByteAt(i)
-			if b == b'\'' {
-				i += 1
-				continue
-			}
-			if b < b'0' || b > b'7' { return .None }
-			acc = acc << 3 | (b - b'0') as U64
-			i += 1
-		}
-		return .Some(acc as I64)
-	}
-	var acc: U64 = 0
+	let maxU64: U64 = 0xFFFFFFFFFFFFFFFF as U64
+	var base: U64 = 10 as U64
 	var i: I64 = 0
+	var digitsStart: I64 = 0
+	if core.Len() >= 2 && core.ByteAt(0) == b'0' && (core.ByteAt(1) == b'x' || core.ByteAt(1) == b'X') {
+		base = 16 as U64
+		digitsStart = 2
+	} else if core.Len() >= 2 && core.ByteAt(0) == b'0' && (core.ByteAt(1) == b'b' || core.ByteAt(1) == b'B') {
+		base = 2 as U64
+		digitsStart = 2
+	} else if core.Len() >= 2 && core.ByteAt(0) == b'0' {
+		base = 8 as U64
+		digitsStart = 1
+	}
+	i = digitsStart
+	var acc: U64 = 0 as U64
+	var anyDigit = false
 	for i < core.Len() {
 		let b = core.ByteAt(i)
 		if b == b'\'' {
 			i += 1
 			continue
 		}
-		if !IsDigit(b) { return .None }
-		acc = acc * 10 + (b - b'0') as U64
+		var d: I64 = -1
+		if base == 16 as U64 {
+			d = HexDigitVal(b)
+		} else if base == 2 as U64 {
+			d = if b == b'0' {
+				0
+			} else if b == b'1' {
+				1
+			} else {
+				-1
+			}
+		} else if base == 8 as U64 {
+			d = if b >= b'0' && b <= b'7' { (b - b'0') as I64 } else { -1 }
+		} else {
+			d = if IsDigit(b) { (b - b'0') as I64 } else { -1 }
+		}
+		if d < 0 { return .None }
+		anyDigit = true
+		let du = d as U64
+		if acc > (maxU64 - du) / base { return .None }
+		acc = acc * base + du
 		i += 1
 	}
+	if !anyDigit { return .None }
 	.Some(acc as I64)
 }
 
@@ -181,6 +168,28 @@ fun HasUnsignedSuffix(raw: String) -> Bool {
 			i -= 1
 		} else {
 			break
+		}
+	}
+	false
+}
+
+/// Returns true when `expr` contains an integer literal whose bit pattern exceeds `I64` max
+/// (so its C type is an unsigned 64-bit type even without a `U`/`ULL` suffix).
+fun HasHugeUnsignedLiteral(expr: String) -> Bool {
+	let n = expr.Len()
+	var i: I64 = 0
+	for i < n {
+		if IsDigit(expr.ByteAt(i)) {
+			let start = i
+			for i < n && (IsIdentCont(expr.ByteAt(i)) || expr.ByteAt(i) == b'\'') {
+				i += 1
+			}
+			let lit = expr.Slice(start, i)
+			if let .Some(v) = ParseCIntLiteral(lit) {
+				if v < 0 { return true }
+			}
+		} else {
+			i += 1
 		}
 	}
 	false
@@ -268,6 +277,52 @@ fun JoinLineContinuations(src: String) -> String {
 	sb.Build()
 }
 
+/// Decodes one C escape sequence starting at `src[pos]` (the byte after `\\`), advancing `pos`.
+fun ParseCEscape(src: String, var pos: I64) -> I64 {
+	if pos >= src.Len() { return 0 }
+	let e = src.ByteAt(pos)
+	pos += 1
+	if e == b'n' { return 10 }
+	if e == b'r' { return 13 }
+	if e == b't' { return 9 }
+	if e == b'a' { return 7 }
+	if e == b'b' { return 8 }
+	if e == b'f' { return 12 }
+	if e == b'v' { return 11 }
+	if e == b'\\' { return 92 }
+	if e == b'\'' { return 39 }
+	if e == b'"' { return 34 }
+	if e == b'?' { return 63 }
+	if e == b'x' {
+		var v: I64 = 0
+		var digits = 0
+		for pos < src.Len() {
+			let h = HexDigitVal(src.ByteAt(pos))
+			if h < 0 { break }
+			if v <= 0x7FFFFF {
+				v = v * 16 + h
+			}
+			pos += 1
+			digits += 1
+		}
+		if digits == 0 { return b'x' as I64 }
+		return v & 0xFF
+	}
+	if e >= b'0' && e <= b'7' {
+		var v: I64 = (e - b'0') as I64
+		var count = 1
+		for count < 3 && pos < src.Len() {
+			let c = src.ByteAt(pos)
+			if c < b'0' || c > b'7' { break }
+			v = v * 8 + (c - b'0') as I64
+			pos += 1
+			count += 1
+		}
+		return v & 0xFF
+	}
+	e as I64
+}
+
 /// Unescapes a C string literal body (without surrounding quotes).
 fun UnescapeCString(raw: String) -> String {
 	let sb = StringBuilder.New()
@@ -277,23 +332,8 @@ fun UnescapeCString(raw: String) -> String {
 		let b = raw.ByteAt(i)
 		if b == b'\\' && i + 1 < n {
 			i += 1
-			let e = raw.ByteAt(i)
-			if e == b'n' {
-				sb.AppendByte(b'\n')
-			} else if e == b'r' {
-				sb.AppendByte(b'\r')
-			} else if e == b't' {
-				sb.AppendByte(b'\t')
-			} else if e == b'"' {
-				sb.AppendByte(b'"')
-			} else if e == b'\\' {
-				sb.AppendByte(b'\\')
-			} else if e == b'0' {
-				sb.AppendByte(0)
-			} else {
-				sb.AppendByte(e)
-			}
-			i += 1
+			let v = ParseCEscape(raw, var i)
+			sb.AppendByte((v & 0xFF) as U8)
 		} else {
 			sb.AppendByte(b)
 			i += 1
@@ -541,19 +581,7 @@ def ConstExprParser {
 					var ch: I64 = 0
 					if self.src.ByteAt(self.pos) == b'\\' && self.pos + 1 < self.src.Len() {
 						self.pos += 1
-						let e = self.src.ByteAt(self.pos)
-						ch = if e == b'n' {
-							10
-						} else if e == b'r' {
-							13
-						} else if e == b't' {
-							9
-						} else if e == b'0' {
-							0
-						} else {
-							e as I64
-						}
-						self.pos += 1
+						ch = ParseCEscape(self.src, var self.pos)
 					} else {
 						ch = self.src.ByteAt(self.pos) as I64
 						self.pos += 1
@@ -1454,11 +1482,12 @@ fun PreprocessHeader(rawSrc: String) -> PreprocResult {
 				} else {
 					if let .Some(v) = EvalCConstExpr(valRaw, constMap) {
 						constMap.Set(name, v)
+						let hugeUnsigned = HasHugeUnsignedLiteral(valRaw)
 						consts.Push(CConst{
 							name: name
 							value: .Int(v)
-							isUnsigned: HasUnsignedMarker(valRaw)
-							isU64: HasUnsigned64Marker(valRaw)
+							isUnsigned: HasUnsignedMarker(valRaw) || hugeUnsigned
+							isU64: HasUnsigned64Marker(valRaw) || hugeUnsigned
 						})
 						objMacros.Set(name, .None)
 					} else if !IsTypeKeyword(name) && name != "typedef" {
@@ -1526,19 +1555,7 @@ fun LexC(src: String) -> List[CTok] {
 			var ch: I64 = 0
 			if i < n && src.ByteAt(i) == b'\\' && i + 1 < n {
 				i += 1
-				let e = src.ByteAt(i)
-				ch = if e == b'n' {
-					10
-				} else if e == b'r' {
-					13
-				} else if e == b't' {
-					9
-				} else if e == b'0' {
-					0
-				} else {
-					e as I64
-				}
-				i += 1
+				ch = ParseCEscape(src, var i)
 			} else if i < n {
 				ch = src.ByteAt(i) as I64
 				i += 1
@@ -1613,6 +1630,11 @@ fun IsTypeKeyword(s: String) -> Bool {
 struct ParamListResult {
 	params: List[CParam]
 	isVariadic: Bool
+}
+
+struct ParsedRecordBody {
+	fields: List[CField]
+	hasBitfields: Bool
 }
 
 struct CParser {
@@ -1885,13 +1907,13 @@ def CParser {
 			}
 			let isUnion = kw == "union"
 			if self.IsSym("{") {
-				let fields = self.ParseRecordBody()
+				let body = self.ParseRecordBody()
 				if tag.Len() > 0 {
 					self.RegisterRecord(CRecord{
 						name: tag
 						isUnion: isUnion
-						isOpaque: false
-						fields: fields
+						isOpaque: body.hasBitfields
+						fields: body.fields
 					})
 					return .Some(box CType.Named(tag))
 				}
@@ -1980,7 +2002,10 @@ def CParser {
 			if hasVoid { return .Some(box CType.Void) }
 			if hasBool { return .Some(box CType.Bool) }
 			if hasFloat { return .Some(box CType.Float) }
-			if hasDouble { return .Some(box CType.Double) }
+			if hasDouble {
+				if longCount >= 1 { return .Some(box CType.LongDouble) }
+				return .Some(box CType.Double)
+			}
 			if hasChar {
 				if isUnsigned { return .Some(box CType.UChar) }
 				if isSigned { return .Some(box CType.SChar) }
@@ -2153,9 +2178,12 @@ def CParser {
 		ParamListResult{ params: params; isVariadic: isVariadic }
 	}
 
-	fun ParseRecordBody(var self) -> List[CField] {
+	fun ParseRecordBody(var self) -> ParsedRecordBody {
 		let fields: List[CField] = []
-		if !self.ExpectSym("{") { return fields }
+		var hasBitfields = false
+		if !self.ExpectSym("{") {
+			return ParsedRecordBody{ fields: fields; hasBitfields: false }
+		}
 		for !self.IsEof() && !self.IsSym("}") {
 			self.SkipQualifiers()
 			if self.IsSym("}") { break }
@@ -2163,19 +2191,70 @@ def CParser {
 				self.pos += 1
 				continue
 			}
-			// Handle anonymous nested struct/union: flatten fields if no field name follows `}`
+			// Anonymous inline struct/union: model as a synthetic nested record plus a field
+			// so that layout/overlap semantics are preserved instead of flattening fields.
 			if (self.IsIdent("struct") || self.IsIdent("union")) && self.Peek(1).text == "{" {
+				let nestedIsUnion = self.Cur().text == "union"
 				self.pos += 1
 				let nested = self.ParseRecordBody()
+				if nested.hasBitfields {
+					// A nested record with bitfields makes the enclosing layout unpredictable too.
+					hasBitfields = true
+				}
+				var anonName = "__anon_" + I64ToString(self.ir.records.Len())
+				for self.recordIndex.Has(anonName) {
+					anonName = anonName + "_"
+				}
+				self.RegisterRecord(CRecord{
+					name: anonName
+					isUnion: nestedIsUnion
+					isOpaque: nested.hasBitfields
+					fields: nested.fields
+				})
+				let innerBase = box CType.Named(anonName)
 				if self.IsSym(";") {
-					for nf in nested {
-						fields.Push(nf)
-					}
 					self.pos += 1
+					var fieldName = "anon" + I64ToString(fields.Len())
+					var stillDup = true
+					for stillDup {
+						stillDup = false
+						for existing in fields {
+							if existing.name == fieldName {
+								stillDup = true
+								break
+							}
+						}
+						if stillDup {
+							fieldName = fieldName + "_"
+						}
+					}
+					fields.Push(CField{ name: fieldName; ty: innerBase })
 					continue
 				}
-				// Named inline anonymous struct/union field -> skip to `;`
-				self.SkipToStatementEnd()
+				// Named inline anonymous struct/union declarators
+				for !self.IsEof() && !self.IsSym(";") && !self.IsSym("}") {
+					let ptrTy = self.ParsePointers(innerBase)
+					let arrTy = self.ParseArraySuffixes(ptrTy)
+					var fName = ""
+					match self.Cur().kind {
+						.Ident => {
+							fName = self.Advance().text
+						}
+						_ => {}
+					}
+					var isBitfield = false
+					if self.ExpectSym(":") {
+						_ = self.ParseAndEvalExpr(",", ";")
+						isBitfield = true
+						hasBitfields = true
+					}
+					if fName.Len() > 0 && !isBitfield {
+						fields.Push(CField{ name: fName; ty: arrTy })
+					}
+					self.SkipQualifiers()
+					if !self.ExpectSym(",") { break }
+				}
+				_ = self.ExpectSym(";")
 				continue
 			}
 			let baseOpt = self.ParseBaseType()
@@ -2218,11 +2297,11 @@ def CParser {
 						_ => {}
 					}
 					let arrTy = self.ParseArraySuffixes(ptrTy)
-					// Skip optional bitfield `: width`
+					// Bitfields have implementation-defined layout; mark the record unsupported.
 					if self.ExpectSym(":") {
 						_ = self.ParseAndEvalExpr(",", ";")
-					}
-					if fName.Len() > 0 {
+						hasBitfields = true
+					} else if fName.Len() > 0 {
 						fields.Push(CField{ name: fName; ty: arrTy })
 					}
 				}
@@ -2232,7 +2311,7 @@ def CParser {
 			_ = self.ExpectSym(";")
 		}
 		_ = self.ExpectSym("}")
-		fields
+		ParsedRecordBody{ fields: fields; hasBitfields: hasBitfields }
 	}
 
 	fun ParseTypedef(var self) {
@@ -2297,7 +2376,8 @@ def CParser {
 				_ => {}
 			}
 			if self.IsSym("{") {
-				let fields = self.ParseRecordBody()
+				let body = self.ParseRecordBody()
+				let fields = body.fields
 				self.SkipQualifiers()
 				let ptrTy = self.ParsePointers(box CType.Named(tag))
 				var alias = ""
@@ -2318,7 +2398,7 @@ def CParser {
 					self.RegisterRecord(CRecord{
 						name: recName
 						isUnion: isUnion
-						isOpaque: false
+						isOpaque: body.hasBitfields
 						fields: fields
 					})
 					self.ir.typedefs.Push(CTypedef{ name: alias; target: box CType.Pointer(box CType.Named(recName)) })
@@ -2327,7 +2407,7 @@ def CParser {
 					self.RegisterRecord(CRecord{
 						name: recName
 						isUnion: isUnion
-						isOpaque: false
+						isOpaque: body.hasBitfields
 						fields: fields
 					})
 					if tag.Len() > 0 && alias.Len() > 0 && tag != alias {
@@ -2495,14 +2575,14 @@ def CParser {
 					_ => {}
 				}
 				if self.IsSym("{") {
-					let fields = self.ParseRecordBody()
+					let body = self.ParseRecordBody()
 					if self.IsSym(";") {
 						self.pos += 1
 						self.RegisterRecord(CRecord{
 							name: tag
 							isUnion: isUnion
-							isOpaque: false
-							fields: fields
+							isOpaque: body.hasBitfields
+							fields: body.fields
 						})
 						continue
 					}
@@ -2620,6 +2700,48 @@ pub fun ParseNamedScalarOrType(name: String) -> ^CType {
 	}
 }
 
+fun HasOpaqueByValueType(ty: CType, opaqueNames: Map[String, Bool]) -> Bool {
+	match ty {
+		.Named(n) => opaqueNames.Get(n) ?? false
+		.Array(elem, _) => HasOpaqueByValueType(*elem, opaqueNames)
+		_ => false
+	}
+}
+
+/// Marks records that embed an opaque record by value as opaque too, so their `@ReprC` layout is never wrong.
+pub fun PropagateOpaqueRecords(ir: HeaderIr) {
+	let opaque: Map[String, Bool] = [:]
+	for rec in ir.records {
+		if rec.isOpaque {
+			opaque.Set(rec.name, true)
+		}
+	}
+	var changed = true
+	for changed {
+		changed = false
+		var i: I64 = 0
+		for i < ir.records.Len() {
+			let rec = ir.records[i]
+			if !rec.isOpaque {
+				for f in rec.fields {
+					if HasOpaqueByValueType(*f.ty, opaque) {
+						ir.records[i] = CRecord{
+							name: rec.name
+							isUnion: rec.isUnion
+							isOpaque: true
+							fields: rec.fields
+						}
+						opaque.Set(rec.name, true)
+						changed = true
+						break
+					}
+				}
+			}
+			i += 1
+		}
+	}
+}
+
 /// Parses C header source text into a `HeaderIr` using the built-in zero-dependency C parser.
 pub fun ParseCHeader(src: String) -> HeaderIr ! BindgenError {
 	let pre = PreprocessHeader(src)
@@ -2637,5 +2759,6 @@ pub fun ParseCHeader(src: String) -> HeaderIr ! BindgenError {
 		parser.ir.consts.Push(c)
 	}
 	parser.ParseTopLevel()
+	PropagateOpaqueRecords(parser.ir)
 	.Ok(parser.ir)
 }

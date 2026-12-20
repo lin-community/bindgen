@@ -5,11 +5,11 @@ Pure-Lin C header to `std.ffi` binding generator with both a reusable library AP
 ## Features
 
 - **Dual Input Frontends**
-  - **Built-in C Header Parser** (zero external dependencies): supports `#define` integer/hex/binary/shift/bitwise/cast/string constants, `enum` (named/anonymous/`typedef enum` with explicit/auto-increment/negative/bitwise values), `typedef`, `struct`, `union`, opaque forward declarations, fixed-size array fields (`Array[T, N]`), function prototypes, function pointers (`?ffi.CFunc[...]`), common qualifiers and API/calling-convention macros (`RLAPI`, `SDL_DECLSPEC`, `SDLCALL`, `ZSTDLIB_API`, `WINAPI`, `__cdecl`, `extern "C"`, etc.), comments, and basic `#ifdef`/`#ifndef`/`#if 0`/`#endif`.
-  - **Clang AST JSON Frontend** (`clang -Xclang -ast-dump=json`): accepts `.json` AST dumps directly (offline, no `clang` needed) or invokes `clang` via `std.process` with `--clang`.
+  - **Built-in C Header Parser** (zero external dependencies): supports `#define` integer/hex/binary/shift/bitwise/cast/string constants, `enum` (named/anonymous/`typedef enum` with explicit/auto-increment/negative/bitwise values), `typedef`, `struct`, `union`, opaque forward declarations, fixed-size array fields (`Array[T, N]`), function prototypes, function pointers (`?ffi.CFunc[...]`), common qualifiers and API/calling-convention macros (`RLAPI`, `SDL_DECLSPEC`, `SDLCALL`, `ZSTDLIB_API`, `WINAPI`, `__cdecl`, `extern "C"`, etc.), comments, and basic `#ifdef`/`#ifndef`/`#if 0`/`#endif`. Bitfield records are emitted as opaque types instead of wrong layouts, and anonymous nested struct/union members become synthetic `@ReprC` records so union overlap is preserved. `long double` is rejected with an explicit unsupported-type diagnostic instead of being silently mapped.
+  - **Clang AST JSON Frontend** (`clang -Xclang -ast-dump=json`): accepts `.json` AST dumps directly (offline, no `clang` needed) or invokes `clang` via `std.process` with `--clang`. Multiple `--input` files may mix `.h` and `.json`; missing local `#include "..."` files are reported as errors.
 - **Dual Output Modes**
   - `--mode static`: generates `@ReprC` structs/unions, constants, type aliases, opaque handles, and `@Extern("c_name")` function declarations.
-  - `--mode dynamic`: generates an `Api` `ffi.CFunc[...]` vtable, cross-platform `LoadLibraryA`/`dlopen` dynamic loader with candidate library resolution and environment variable override, and type-safe wrapper methods on `Api`.
+  - `--mode dynamic`: generates an `Api` `ffi.CFunc[...]` vtable, cross-platform `LoadLibraryA`/`dlopen` dynamic loader with candidate library resolution and environment variable override, and type-safe wrapper methods on `Api`. Variadic C functions cannot be represented by `ffi.CFunc` and are listed in a generated comment instead of being silently omitted; `LoadLibraryFrom` closes a previously loaded default handle before replacing it. Colliding renamed symbols are deterministically suffixed (`FooBar_2`, ...) rather than dropped.
 - **Clean Output**: generated `.lin` files pass `lin fmt --check` and `lin check --deny-warnings` directly.
 
 ## CLI Usage
@@ -19,6 +19,8 @@ Build the CLI binary:
 ```bash
 lin build cmd/bindgen -o bin/bindgen.exe
 ```
+
+> `cmd/bindgen/lin.toml` is a local-only subcommand manifest; its `path = "../.."` dependency is used for local builds and is not part of the root package's published dependencies.
 
 Generate dynamic bindings for a C header:
 

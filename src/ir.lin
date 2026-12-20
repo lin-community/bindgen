@@ -92,6 +92,7 @@ pub enum CType {
 	UIntPtr
 	Float
 	Double
+	LongDouble
 	Pointer(^CType)
 	Array(^CType, I64)
 	Named(String)

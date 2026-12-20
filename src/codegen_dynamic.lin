@@ -260,8 +260,10 @@ pub fun GenerateDynamic(ir: HeaderIr, cfg: BindgenConfig) -> String {
 	// Shared types, constants, enums, structs, unions, typedefs
 	EmitSharedDecls(sb, ir, cfg, knownTypes, emittedNames)
 
-	// Prepare dynamic function entries (skip C variadics since CFunc does not support variadics)
+	// Prepare dynamic function entries (C variadics are documented as omitted since CFunc has no variadic support)
 	let dynFuncs: List[DynFuncEntry] = []
+	let omittedVariadic: List[String] = []
+	let emittedCFuncs: Map[String, Bool] = [:]
 	let usedFieldNames: Map[String, Bool] = [:]
 	usedFieldNames.Set("handle", true)
 	usedFieldNames.Set("path", true)
@@ -269,10 +271,14 @@ pub fun GenerateDynamic(ir: HeaderIr, cfg: BindgenConfig) -> String {
 	usedMethodNames.Set("Handle", true)
 	usedMethodNames.Set("LibraryPath", true)
 
-	var fnIdx: I64 = 0
 	for fn in ir.funcs {
 		if fn.name.Len() == 0 || !ShouldInclude(fn.name, cfg) { continue }
-		if fn.isVariadic { continue }
+		if emittedCFuncs.Has(fn.name) { continue }
+		emittedCFuncs.Set(fn.name, true)
+		if fn.isVariadic {
+			omittedVariadic.Push(fn.name)
+			continue
+		}
 		let params = BuildFuncParams(fn, knownTypes, cfg)
 		let retType = MapCType(*fn.ret, true, knownTypes)
 
@@ -291,17 +297,8 @@ pub fun GenerateDynamic(ir: HeaderIr, cfg: BindgenConfig) -> String {
 		sigSb.Append("]")
 
 		let stripped = StripPrefix(fn.name, cfg)
-		var fieldName = ToCamelCase(stripped)
-		if usedFieldNames.Has(fieldName) {
-			fieldName = fieldName + "_" + I64ToString(fnIdx)
-		}
-		usedFieldNames.Set(fieldName, true)
-
-		var methodName = RenameFunc(fn.name, cfg)
-		if usedMethodNames.Has(methodName) {
-			methodName = methodName + "_" + I64ToString(fnIdx)
-		}
-		usedMethodNames.Set(methodName, true)
+		let fieldName = AllocUniqueName(usedFieldNames, ToCamelCase(stripped))
+		let methodName = AllocUniqueName(usedMethodNames, RenameFunc(fn.name, cfg))
 
 		dynFuncs.Push(DynFuncEntry{
 			cName: fn.name
@@ -311,7 +308,19 @@ pub fun GenerateDynamic(ir: HeaderIr, cfg: BindgenConfig) -> String {
 			retType: retType
 			params: params
 		})
-		fnIdx += 1
+	}
+
+	if omittedVariadic.Len() > 0 {
+		sb.Append("// NOTE: variadic C functions omitted in dynamic mode (ffi.CFunc does not support variadics): ")
+		var oi: I64 = 0
+		for ov in omittedVariadic {
+			if oi > 0 {
+				sb.Append(", ")
+			}
+			sb.Append(ov)
+			oi += 1
+		}
+		sb.Append("\n\n")
 	}
 
 	// Api struct
@@ -349,6 +358,28 @@ pub fun GenerateDynamic(ir: HeaderIr, cfg: BindgenConfig) -> String {
 	}
 	if dynFuncs.Len() == 0 {
 		sb.Append("\t.Ok(box Api{ handle: handle; path: path })\n")
+	} else if dynFuncs.Len() == 1 {
+		let df = dynFuncs[0]
+		let single = StringBuilder.New()
+		single.Append("\t.Ok(box Api{ handle: handle; path: path; ")
+		single.Append(df.fieldName)
+		single.Append(": p0 as ")
+		single.Append(df.sigType)
+		single.Append(" })")
+		let singleStr = single.Build()
+		if singleStr.Len() <= 85 {
+			sb.Append(singleStr)
+			sb.Append("\n")
+		} else {
+			sb.Append("\t.Ok(box Api{\n")
+			sb.Append("\t\thandle: handle\n")
+			sb.Append("\t\tpath: path\n")
+			sb.Append("\t\t")
+			sb.Append(df.fieldName)
+			sb.Append(": p0 as ")
+			sb.Append(df.sigType)
+			sb.Append("\n\t})\n")
+		}
 	} else {
 		sb.Append("\t.Ok(box Api{\n")
 		sb.Append("\t\thandle: handle\n")
@@ -414,9 +445,17 @@ pub fun GenerateDynamic(ir: HeaderIr, cfg: BindgenConfig) -> String {
 
 	sb.Append("/// Explicitly loads the shared library from `path` and sets it as the default backend.\n")
 	sb.Append("pub fun LoadLibraryFrom(path: String) -> Unit ! LoadError {\n")
+	sb.Append("\tif path == \"\" {\n")
+	sb.Append("\t\t_ = try LoadApi(\"\")\n")
+	sb.Append("\t\treturn .Ok(.())\n")
+	sb.Append("\t}\n")
 	sb.Append("\tlet api = try LoadApi(path)\n")
+	sb.Append("\tlet prev = unsafe { gDefaultApi }\n")
 	sb.Append("\tunsafe {\n")
 	sb.Append("\t\tgDefaultApi = .Some(api)\n")
+	sb.Append("\t}\n")
+	sb.Append("\tif let .Some(old) = prev {\n")
+	sb.Append("\t\tDynClose(old.handle)\n")
 	sb.Append("\t}\n")
 	sb.Append("\t.Ok(.())\n")
 	sb.Append("}\n\n")
