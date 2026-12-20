@@ -168,3 +168,123 @@ fun TestCParserEnumsStructsUnionsOpaquesAndFuncPtrs(t: ^testing.Test) {
 	t.Equal(ir.funcs[4].name, "printf_like")
 	t.Assert(ir.funcs[4].isVariadic)
 }
+
+@Test
+fun TestCParserExportCallingConvNoexceptAndStaticConst(t: ^testing.Test) {
+	let hdr = """
+		#define WGPU_EXPORT
+		#define WGPU_NULLABLE
+		#define WGPU_FUNCTION_ATTRIBUTE
+		#define WGPU_STRUCTURE_ATTRIBUTE
+		#define DLLEXPORT
+		#define DLLCALL
+		#define WEBP_EXTERN extern
+		#define WEBP_NODISCARD
+		#define MY_CUSTOM_EXPORT
+
+		typedef unsigned int ALuint;
+		typedef int ALenum;
+		typedef struct ALCdevice ALCdevice;
+		typedef char ALCchar;
+		typedef void *tjhandle;
+		typedef uint64_t WGPUFlags;
+		typedef WGPUFlags WGPUBufferUsage;
+
+		static const WGPUBufferUsage WGPUBufferUsage_None = 0x0000000000000000;
+		static const WGPUBufferUsage WGPUBufferUsage_CopySrc = 0x0000000000000004;
+		static const WGPUBufferUsage WGPUBufferUsage_CopyAll = WGPUBufferUsage_CopySrc | 0x0000000000000008;
+
+		typedef struct WGPUStringView {
+			WGPU_NULLABLE char const * data;
+			size_t length;
+		} WGPUStringView WGPU_STRUCTURE_ATTRIBUTE;
+
+		typedef void (AL_APIENTRY *LPALSOURCEPLAY)(ALuint source) AL_API_NOEXCEPT17;
+		typedef void (*WGPURequestAdapterCallback)(
+			int status, WGPU_NULLABLE void* adapter, WGPUStringView message,
+			WGPU_NULLABLE void* userdata1, WGPU_NULLABLE void* userdata2) WGPU_FUNCTION_ATTRIBUTE;
+
+		AL_API void AL_APIENTRY alSourcePlay(ALuint source) AL_API_NOEXCEPT;
+		ALC_API ALCdevice* ALC_APIENTRY alcOpenDevice(const ALCchar *devicename) ALC_API_NOEXCEPT;
+		ALC_API const ALCchar* ALC_APIENTRY alcGetString(ALCdevice *device, ALCenum param) ALC_API_NOEXCEPT;
+		DLLEXPORT tjhandle DLLCALL tjInitCompress(void);
+		WEBP_NODISCARD WEBP_EXTERN int WebPGetInfo(const uint8_t* data, size_t data_size, int* width, int* height);
+		WGPU_EXPORT void* wgpuCreateInstance(WGPU_NULLABLE void const * descriptor) WGPU_FUNCTION_ATTRIBUTE;
+		WGPU_EXPORT WGPU_NULLABLE void* wgpuDeviceCreateBuffer(void* device, void const * descriptor) WGPU_FUNCTION_ATTRIBUTE;
+		MY_CUSTOM_EXPORT int custom_exported_fn(int x);
+		"""
+
+	let ir = match ParseCHeader(hdr) {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ParseCHeader failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Verify static const U64 bitmask constants
+	let constVals: Map[String, I64] = [:]
+	let constU64: Map[String, Bool] = [:]
+	for c in ir.consts {
+		match c.value {
+			.Int(v) => {
+				constVals.Set(c.name, v)
+				constU64.Set(c.name, c.isU64)
+			}
+			.Str(_) => {}
+		}
+	}
+	t.Equal(constVals.Get("WGPUBufferUsage_None") ?? -1, 0)
+	t.Equal(constVals.Get("WGPUBufferUsage_CopySrc") ?? -1, 4)
+	t.Equal(constVals.Get("WGPUBufferUsage_CopyAll") ?? -1, 12)
+	t.Assert(constU64.Get("WGPUBufferUsage_CopySrc") ?? false)
+
+	// Verify WGPUStringView fields (`data` not misparsed as `char`)
+	var foundStringView = false
+	for rec in ir.records {
+		if rec.name == "WGPUStringView" {
+			foundStringView = true
+			t.Equal(rec.fields.Len(), 2)
+			t.Equal(rec.fields[0].name, "data")
+			t.Equal(rec.fields[1].name, "length")
+		}
+	}
+	t.Assert(foundStringView)
+
+	// Verify function pointer typedefs
+	var foundAlFp = false
+	var foundWgpuCb = false
+	for td in ir.typedefs {
+		if td.name == "LPALSOURCEPLAY" {
+			foundAlFp = true
+			match *td.target {
+				.FuncPtr(_, ps) => t.Equal(ps.Len(), 1)
+				_ => t.Fail("LPALSOURCEPLAY should be FuncPtr")
+			}
+		}
+		if td.name == "WGPURequestAdapterCallback" {
+			foundWgpuCb = true
+			match *td.target {
+				.FuncPtr(_, ps) => t.Equal(ps.Len(), 5)
+				_ => t.Fail("WGPURequestAdapterCallback should be FuncPtr")
+			}
+		}
+	}
+	t.Assert(foundAlFp)
+	t.Assert(foundWgpuCb)
+
+	// Verify all 8 functions parsed
+	t.Equal(ir.funcs.Len(), 8)
+	t.Equal(ir.funcs[0].name, "alSourcePlay")
+	t.Equal(ir.funcs[1].name, "alcOpenDevice")
+	t.Equal(ir.funcs[2].name, "alcGetString")
+	t.Equal(ir.funcs[3].name, "tjInitCompress")
+	t.Equal(ir.funcs[4].name, "WebPGetInfo")
+	t.Equal(ir.funcs[4].params.Len(), 4)
+	t.Equal(ir.funcs[5].name, "wgpuCreateInstance")
+	t.Equal(ir.funcs[5].params.Len(), 1)
+	t.Equal(ir.funcs[6].name, "wgpuDeviceCreateBuffer")
+	t.Equal(ir.funcs[6].params.Len(), 2)
+	t.Equal(ir.funcs[7].name, "custom_exported_fn")
+}

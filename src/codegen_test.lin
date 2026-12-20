@@ -408,3 +408,64 @@ fun TestUnsigned64DefinesAndOsRoutedExtraLibs(t: ^testing.Test) {
 		VerifyGeneratedLinFile(t, linBin, tmpDir + "/zstd_u64_dynamic.lin", out)
 	}
 }
+
+@Test
+fun TestMultiHeaderIncludesAndZeroFuncFmt(t: ^testing.Test) {
+	let tmpDir = ".lin/tmp/bindgen_multi_hdr"
+	_ = fs.EnsureDir(tmpDir + "/sub")
+	_ = fs.WriteText(tmpDir + "/sub/types.h", "typedef unsigned int MyUint;\n")
+	_ = fs.WriteText(tmpDir + "/sub/a.h", "#include \"sub/types.h\"\nAL_API void AL_APIENTRY fn_a(MyUint x) AL_API_NOEXCEPT;\n")
+	_ = fs.WriteText(tmpDir + "/sub/b.h", "#include \"./types.h\"\nALC_API MyUint ALC_APIENTRY fn_b(void) ALC_API_NOEXCEPT;\n")
+	_ = fs.WriteText(tmpDir + "/umbrella.h", "#include \"sub/a.h\"\n#include \"sub/b.h\"\n")
+
+	var cfg = BindgenConfig.Default()
+	cfg.mode = .Dynamic
+	cfg.libName = "openal"
+	cfg.rename = .Keep
+
+	// Test umbrella header with nested local #include "..."
+	let outUmbrella = match GenerateFromFile(tmpDir + "/umbrella.h", cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(outUmbrella.Contains("pub type MyUint = U32"))
+	t.Assert(outUmbrella.Contains("pub fun fn_a(self, x: MyUint)"))
+	t.Assert(outUmbrella.Contains("pub fun fn_b(self) -> MyUint"))
+
+	// Test repeatable --input via GenerateFromFiles and ParseCliArgs
+	let cliOpts = match ParseCliArgs(["-i", tmpDir + "/sub/a.h", "-i", tmpDir + "/sub/b.h", "--mode", "dynamic"]) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(cliOpts.inputPaths.Len(), 2)
+	let outMulti = match GenerateFromFiles(cliOpts.inputPaths, cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(outMulti.Contains("pub fun fn_a(self, x: MyUint)"))
+	t.Assert(outMulti.Contains("pub fun fn_b(self) -> MyUint"))
+
+	// Test 0-function dynamic output passes lin fmt --check
+	let zeroOut = match GenerateFromHeader("typedef int OnlyType;\n", cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(zeroOut.Contains(".Ok(box Api{ handle: handle; path: path })"))
+
+	if let .Some(linBin) = FindLinBinary() {
+		VerifyGeneratedLinFile(t, linBin, tmpDir + "/umbrella_dynamic.lin", outUmbrella)
+		VerifyGeneratedLinFile(t, linBin, tmpDir + "/zero_func_dynamic.lin", zeroOut)
+	}
+}

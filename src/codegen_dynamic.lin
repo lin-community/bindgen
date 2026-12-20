@@ -347,21 +347,25 @@ pub fun GenerateDynamic(ir: HeaderIr, cfg: BindgenConfig) -> String {
 		sb.Append("\")\n")
 		si += 1
 	}
-	sb.Append("\t.Ok(box Api{\n")
-	sb.Append("\t\thandle: handle\n")
-	sb.Append("\t\tpath: path\n")
-	si = 0
-	for df in dynFuncs {
-		sb.Append("\t\t")
-		sb.Append(df.fieldName)
-		sb.Append(": p")
-		sb.AppendI64(si)
-		sb.Append(" as ")
-		sb.Append(df.sigType)
-		sb.Append("\n")
-		si += 1
+	if dynFuncs.Len() == 0 {
+		sb.Append("\t.Ok(box Api{ handle: handle; path: path })\n")
+	} else {
+		sb.Append("\t.Ok(box Api{\n")
+		sb.Append("\t\thandle: handle\n")
+		sb.Append("\t\tpath: path\n")
+		si = 0
+		for df in dynFuncs {
+			sb.Append("\t\t")
+			sb.Append(df.fieldName)
+			sb.Append(": p")
+			sb.AppendI64(si)
+			sb.Append(" as ")
+			sb.Append(df.sigType)
+			sb.Append("\n")
+			si += 1
+		}
+		sb.Append("\t})\n")
 	}
-	sb.Append("\t})\n")
 	sb.Append("}\n\n")
 
 	// Global cache + LoadApi / LoadLibraryFrom / IsAvailable / LoadedLibraryPath

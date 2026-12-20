@@ -621,6 +621,18 @@ struct PreprocResult {
 	cleanCode: String
 	consts: List[CConst]
 	constMap: Map[String, I64]
+	noiseMacros: Map[String, Bool]
+}
+
+fun IsNoiseMacroExpansion(valRaw: String) -> Bool {
+	if valRaw.Len() == 0 { return true }
+	if valRaw == "extern" || valRaw == "const" || valRaw == "inline" || valRaw == "__inline" || valRaw == "__inline__" || valRaw == "static" || valRaw == "noexcept" || valRaw == "__cdecl" || valRaw == "__stdcall" || valRaw == "__fastcall" || valRaw == "WINAPI" || valRaw == "APIENTRY" {
+		return true
+	}
+	if valRaw.StartsWith("__declspec") || valRaw.StartsWith("__attribute__") || valRaw.StartsWith("extern ") || valRaw.StartsWith("noexcept") || valRaw.StartsWith("inline ") {
+		return true
+	}
+	false
 }
 
 fun PreprocessHeader(rawSrc: String) -> PreprocResult {
@@ -631,6 +643,7 @@ fun PreprocessHeader(rawSrc: String) -> PreprocResult {
 	let sb = StringBuilder.New()
 	let consts: List[CConst] = []
 	let constMap: Map[String, I64] = [:]
+	let noiseMacros: Map[String, Bool] = [:]
 	// Stack of booleans: true = currently skipping this conditional branch.
 	let skipStack: List[Bool] = []
 
@@ -695,7 +708,12 @@ fun PreprocessHeader(rawSrc: String) -> PreprocResult {
 				// Function-like macro: `#define FOO(x) ...` (no whitespace before `(`)
 				if i < body.Len() && body.ByteAt(i) == b'(' { continue }
 				let valRaw = body.Slice(i, body.Len()).Trim()
-				if valRaw.Len() == 0 { continue }
+				if IsNoiseMacroExpansion(valRaw) {
+					if !IsTypeKeyword(name) && name != "typedef" {
+						noiseMacros.Set(name, true)
+					}
+					continue
+				}
 				if valRaw.ByteAt(0) == b'"' && valRaw.Len() >= 2 && valRaw.ByteAt(valRaw.Len() - 1) == b'"' {
 					let inner = UnescapeCString(valRaw.Slice(1, valRaw.Len() - 1))
 					consts.Push(CConst{
@@ -732,7 +750,12 @@ fun PreprocessHeader(rawSrc: String) -> PreprocResult {
 		}
 	}
 
-	PreprocResult{ cleanCode: sb.Build(); consts: consts; constMap: constMap }
+	PreprocResult{
+		cleanCode: sb.Build()
+		consts: consts
+		constMap: constMap
+		noiseMacros: noiseMacros
+	}
 }
 
 // --- Lexer ---
@@ -837,14 +860,14 @@ fun LexC(src: String) -> List[CTok] {
 
 fun IsNoiseQualifier(s: String) -> Bool {
 	match s {
-		"const" | "volatile" | "restrict" | "__restrict" | "__restrict__" | "extern" | "static" | "inline" | "__inline" | "__inline__" | "register" | "auto" | "_Nonnull" | "_Nullable" | "_Null_unspecified" | "WINAPI" | "APIENTRY" | "CALLBACK" | "__cdecl" | "__stdcall" | "__fastcall" | "RLAPI" | "RMAPI" | "SDL_DECLSPEC" | "SDLCALL" | "SDL_FORCE_INLINE" | "SDL_MALLOC" | "SDL_RETURNS_NONNULL" | "SDL_PRINTF_FORMAT_STRING" | "SDL_SCANF_FORMAT_STRING" | "ZSTDLIB_API" | "ZSTDLIB_VISIBLE" | "ZSTDLIB_STATIC_API" | "ZSTDLIB_HIDDEN" | "ZSTD_API" | "EXPORT" | "DLL_EXPORT" => true
+		"const" | "volatile" | "restrict" | "__restrict" | "__restrict__" | "extern" | "static" | "inline" | "__inline" | "__inline__" | "register" | "auto" | "_Nonnull" | "_Nullable" | "_Null_unspecified" | "_Noreturn" | "noexcept" | "WINAPI" | "APIENTRY" | "CALLBACK" | "__cdecl" | "__stdcall" | "__fastcall" | "CDECL" | "STDCALL" | "RLAPI" | "RMAPI" | "SDL_DECLSPEC" | "SDLCALL" | "SDL_FORCE_INLINE" | "SDL_MALLOC" | "SDL_RETURNS_NONNULL" | "SDL_PRINTF_FORMAT_STRING" | "SDL_SCANF_FORMAT_STRING" | "ZSTDLIB_API" | "ZSTDLIB_VISIBLE" | "ZSTDLIB_STATIC_API" | "ZSTDLIB_HIDDEN" | "ZSTD_API" | "EXPORT" | "DLL_EXPORT" | "DLLEXPORT" | "DLLIMPORT" | "DLLCALL" | "AL_API" | "ALC_API" | "AL_APIENTRY" | "ALC_APIENTRY" | "AL_API_NOEXCEPT" | "ALC_API_NOEXCEPT" | "AL_API_NOEXCEPT17" | "ALC_API_NOEXCEPT17" | "WEBP_EXTERN" | "WEBP_NODISCARD" | "WGPU_EXPORT" | "WGPU_FUNCTION_ATTRIBUTE" | "WGPU_NULLABLE" | "WGPU_OBJECT_ATTRIBUTE" | "WGPU_ENUM_ATTRIBUTE" | "WGPU_STRUCTURE_ATTRIBUTE" | "MA_API" => true
 		_ => false
 	}
 }
 
 fun IsNoiseMacroWithArgs(s: String) -> Bool {
 	match s {
-		"__attribute__" | "__declspec" | "_Alignas" | "ZSTD_DEPRECATED" | "SDL_IN_BYTECAP" | "SDL_OUT_BYTECAP" | "SDL_INOUT_Z_CAP" | "SDL_OUT_Z_BYTECAP" | "SDL_PRINTF_VARARG_FUNC" | "SDL_PRINTF_VARARG_FUNCV" | "SDL_SCANF_VARARG_FUNC" | "SDL_ALLOC_SIZE" | "SDL_ALLOC_SIZE2" | "SDL_ACQUIRE" | "SDL_RELEASE" | "DEPRECATED" => true
+		"__attribute__" | "__declspec" | "_Alignas" | "noexcept" | "ZSTD_DEPRECATED" | "SDL_IN_BYTECAP" | "SDL_OUT_BYTECAP" | "SDL_INOUT_Z_CAP" | "SDL_OUT_Z_BYTECAP" | "SDL_PRINTF_VARARG_FUNC" | "SDL_PRINTF_VARARG_FUNCV" | "SDL_SCANF_VARARG_FUNC" | "SDL_ALLOC_SIZE" | "SDL_ALLOC_SIZE2" | "SDL_ACQUIRE" | "SDL_RELEASE" | "DEPRECATED" | "WEBP_DEPRECATED" | "AL_DEPRECATED" | "WGPU_DEPRECATED" => true
 		_ => false
 	}
 }
@@ -867,6 +890,8 @@ struct CParser {
 	ir: HeaderIr
 	constMap: Map[String, I64]
 	recordIndex: Map[String, I64]
+	noiseMacros: Map[String, Bool]
+	typedefMap: Map[String, ^CType]
 }
 
 def CParser {
@@ -940,10 +965,6 @@ def CParser {
 			match self.Cur().kind {
 				.Ident => {
 					let t = self.Cur().text
-					if IsNoiseQualifier(t) {
-						self.pos += 1
-						continue
-					}
 					if IsNoiseMacroWithArgs(t) {
 						self.pos += 1
 						if self.IsSym("(") {
@@ -951,10 +972,95 @@ def CParser {
 						}
 						continue
 					}
+					if IsNoiseQualifier(t) || self.noiseMacros.Has(t) {
+						self.pos += 1
+						continue
+					}
 					break
 				}
 				_ => break
 			}
+		}
+	}
+
+	/// Skips trailing attributes/noexcept/macros appearing before `;` or `{` (e.g. `AL_API_NOEXCEPT`, `WGPU_STRUCTURE_ATTRIBUTE`, `__attribute__((...))`).
+
+	fun SkipTrailingAttrs(var self) {
+		for !self.IsEof() && !self.IsSym(";") && !self.IsSym("{") {
+			match self.Cur().kind {
+				.Ident => {
+					self.pos += 1
+					if self.IsSym("(") {
+						self.SkipBalanced("(", ")")
+					}
+				}
+				_ => break
+			}
+		}
+	}
+
+	/// Returns true when positioned at `([CallConv...] * ...)` of a function-pointer declarator.
+
+	fun IsFuncPtrParenStart(self) -> Bool {
+		if !self.IsSym("(") { return false }
+		var off: I64 = 1
+		for true {
+			let tok = self.Peek(off)
+			match tok.kind {
+				.Sym => return tok.text == "*"
+				.Ident => {
+					off += 1
+				}
+				_ => return false
+			}
+		}
+		false
+	}
+
+	/// Consumes `(` + optional calling-convention identifiers + `*`.
+
+	fun ConsumeFuncPtrParenStar(var self) {
+		_ = self.ExpectSym("(")
+		for !self.IsEof() && !self.IsSym("*") && !self.IsSym(")") {
+			self.pos += 1
+		}
+		_ = self.ExpectSym("*")
+	}
+
+	/// Resolves typedef chains to inspect the underlying scalar type for `static const` declarations.
+
+	fun ResolveUnderlyingType(self, ty: ^CType) -> ^CType {
+		var cur = ty
+		var depth: I64 = 0
+		for depth < 16 {
+			match *cur {
+				.Named(name) => {
+					if let .Some(next) = self.typedefMap.Get(name) {
+						cur = next
+						depth += 1
+					} else {
+						break
+					}
+				}
+				_ => break
+			}
+		}
+		cur
+	}
+
+	fun IsU64Type(self, ty: ^CType) -> Bool {
+		let resolved = self.ResolveUnderlyingType(ty)
+		match *resolved {
+			.U64 | .ULongLong | .Size | .UIntPtr => true
+			_ => false
+		}
+	}
+
+	fun IsUnsignedType(self, ty: ^CType) -> Bool {
+		let resolved = self.ResolveUnderlyingType(ty)
+		match *resolved {
+			.UChar | .UShort | .UInt | .ULong | .ULongLong | .U8 | .U16 | .U32 | .U64 | .Size | .UIntPtr => true
+			_ => false
 		}
 	}
 
@@ -1273,9 +1379,9 @@ def CParser {
 				}
 			}
 			let ptrTy = self.ParsePointers(baseTy)
-			// Check for function pointer parameter: `ret (*name)(p1, p2)` or `ret (*)(p1, p2)`
-			if self.IsSym("(") && self.Peek(1).text == "*" {
-				self.pos += 2 // '(' '*'
+			// Check for function pointer parameter: `ret (*name)(p1, p2)` or `ret (CALLCONV *name)(p1, p2)`
+			if self.IsFuncPtrParenStart() {
+				self.ConsumeFuncPtrParenStar()
 				self.SkipQualifiers()
 				var pName = ""
 				match self.Cur().kind {
@@ -1352,8 +1458,8 @@ def CParser {
 			// Support comma-separated declarators: `unsigned char r, g, b, a;`
 			for !self.IsEof() && !self.IsSym(";") && !self.IsSym("}") {
 				let ptrTy = self.ParsePointers(baseTy)
-				if self.IsSym("(") && self.Peek(1).text == "*" {
-					self.pos += 2 // '(' '*'
+				if self.IsFuncPtrParenStart() {
+					self.ConsumeFuncPtrParenStar()
 					self.SkipQualifiers()
 					var fName = ""
 					match self.Cur().kind {
@@ -1422,6 +1528,7 @@ def CParser {
 					}
 					_ => {}
 				}
+				self.SkipTrailingAttrs()
 				_ = self.ExpectSym(";")
 				let primary = if alias.Len() > 0 { alias } else { tag }
 				self.ir.enums.Push(CEnum{ name: primary; items: items })
@@ -1438,6 +1545,7 @@ def CParser {
 				}
 				_ => {}
 			}
+			self.SkipTrailingAttrs()
 			_ = self.ExpectSym(";")
 			if alias.Len() > 0 && tag.Len() > 0 && alias != tag {
 				self.ir.typedefs.Push(CTypedef{ name: alias; target: box CType.Named(tag) })
@@ -1467,6 +1575,7 @@ def CParser {
 					}
 					_ => {}
 				}
+				self.SkipTrailingAttrs()
 				_ = self.ExpectSym(";")
 				let isPtrAlias = match *ptrTy {
 					.Pointer(_) => true
@@ -1505,6 +1614,7 @@ def CParser {
 				}
 				_ => {}
 			}
+			self.SkipTrailingAttrs()
 			_ = self.ExpectSym(";")
 			let isPtrAlias = match *targetTy {
 				.Pointer(_) => true
@@ -1539,9 +1649,9 @@ def CParser {
 		}
 		let ptrTy = self.ParsePointers(baseTy)
 
-		// Function pointer typedef: `typedef ret (*FnName)(p1, p2);`
-		if self.IsSym("(") && self.Peek(1).text == "*" {
-			self.pos += 2 // '(' '*'
+		// Function pointer typedef: `typedef ret ([CallConv] *FnName)(p1, p2) [Attrs];`
+		if self.IsFuncPtrParenStart() {
+			self.ConsumeFuncPtrParenStar()
 			self.SkipQualifiers()
 			var fnName = ""
 			match self.Cur().kind {
@@ -1552,13 +1662,16 @@ def CParser {
 			}
 			_ = self.ExpectSym(")")
 			let fnRes = self.ParseParamList()
+			self.SkipTrailingAttrs()
 			_ = self.ExpectSym(";")
 			let fnParamTypes: List[^CType] = []
 			for fp in fnRes.params {
 				fnParamTypes.Push(fp.ty)
 			}
 			if fnName.Len() > 0 {
-				self.ir.typedefs.Push(CTypedef{ name: fnName; target: box CType.FuncPtr(ptrTy, fnParamTypes) })
+				let fpTy = box CType.FuncPtr(ptrTy, fnParamTypes)
+				self.ir.typedefs.Push(CTypedef{ name: fnName; target: fpTy })
+				self.typedefMap.Set(fnName, fpTy)
 			}
 			return
 		}
@@ -1571,9 +1684,11 @@ def CParser {
 			_ => {}
 		}
 		let fullTy = self.ParseArraySuffixes(ptrTy)
+		self.SkipTrailingAttrs()
 		_ = self.ExpectSym(";")
 		if alias.Len() > 0 {
 			self.ir.typedefs.Push(CTypedef{ name: alias; target: fullTy })
+			self.typedefMap.Set(alias, fullTy)
 		}
 	}
 
@@ -1673,7 +1788,7 @@ def CParser {
 				self.pos = savePos
 			}
 
-			// Function prototype: `[RetType] [*] [CallConv] Name ( Params ) [Attrs] ;`
+			// Function prototype or `static const <Type> <Name> = <expr>;`
 			let startPos = self.pos
 			let retBaseOpt = self.ParseBaseType()
 			let retBase = match retBaseOpt {
@@ -1696,9 +1811,37 @@ def CParser {
 				}
 			}
 			self.SkipQualifiers()
+			// If another identifier precedes `(`, the earlier one was a calling-convention/attribute macro.
+			for !self.IsEof() {
+				match self.Cur().kind {
+					.Ident => {
+						funcName = self.Advance().text
+						self.SkipQualifiers()
+					}
+					_ => break
+				}
+			}
+			// `static const <Type> <Name> = <expr>;`
+			if self.ExpectSym("=") {
+				if let .Some(val) = self.ParseAndEvalExpr(";", "") {
+					_ = self.ExpectSym(";")
+					let isU64 = self.IsU64Type(retTy)
+					let isUnsigned = isU64 || self.IsUnsignedType(retTy)
+					self.constMap.Set(funcName, val)
+					self.ir.consts.Push(CConst{
+						name: funcName
+						value: .Int(val)
+						isUnsigned: isUnsigned
+						isU64: isU64
+					})
+					continue
+				}
+				self.SkipToStatementEnd()
+				continue
+			}
 			if self.IsSym("(") {
 				let paramRes = self.ParseParamList()
-				self.SkipQualifiers()
+				self.SkipTrailingAttrs()
 				// Skip inline function definitions `{ ... }`
 				if self.IsSym("{") {
 					self.SkipBalanced("{", "}")
@@ -1755,6 +1898,8 @@ pub fun ParseCHeader(src: String) -> HeaderIr ! BindgenError {
 		ir: HeaderIr.New()
 		constMap: pre.constMap
 		recordIndex: [:]
+		noiseMacros: pre.noiseMacros
+		typedefMap: [:]
 	}
 	for c in pre.consts {
 		parser.ir.consts.Push(c)

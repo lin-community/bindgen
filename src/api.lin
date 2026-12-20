@@ -24,33 +24,207 @@ pub fun GenerateFromClangJson(jsonSrc: String, cfg: BindgenConfig) -> String ! B
 	.Ok(GenerateFromIr(ir, cfg))
 }
 
-/// Reads an input `.h` or `.json` file (or invokes `clang` if `cfg.useClang` is true) and generates Lin FFI bindings.
-pub fun GenerateFromFile(inputPath: String, cfg: BindgenConfig) -> String ! BindgenError {
-	if inputPath.EndsWith(".json") {
-		let jsonText = match fs.ReadText(inputPath) {
-			.Ok(s) => s
-			.Err(e) => {
-				return .Err(BindgenError.New("io", "failed to read input JSON: " + e.message))
-			}
+fun NormalizePathKey(path: String) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < path.Len() {
+		let b = path.ByteAt(i)
+		if b == b'\\' {
+			sb.AppendByte(b'/')
+		} else {
+			sb.AppendByte(b)
 		}
-		return GenerateFromClangJson(jsonText, cfg)
+		i += 1
 	}
-	if cfg.useClang {
-		let ir = try RunClangAstDump(inputPath, cfg.clangArgs)
-		return .Ok(GenerateFromIr(ir, cfg))
+	// Collapse redundant `/./` segments
+	let parts = sb.Build().Split("/")
+	let stack: List[String] = []
+	for p in parts {
+		if p == "." || p == "" && stack.Len() > 0 { continue }
+		if p == ".." && stack.Len() > 0 && stack[stack.Len() - 1] != ".." && stack[stack.Len() - 1] != "" {
+			_ = stack.Pop()
+		} else {
+			stack.Push(p)
+		}
 	}
-	let headerText = match fs.ReadText(inputPath) {
+	let out = StringBuilder.New()
+	var j: I64 = 0
+	for j < stack.Len() {
+		if j > 0 {
+			out.Append("/")
+		}
+		out.Append(stack[j])
+		j += 1
+	}
+	out.Build()
+}
+
+fun DirNameOfPath(path: String) -> String {
+	let norm = NormalizePathKey(path)
+	var lastSlash: I64 = -1
+	var i: I64 = 0
+	for i < norm.Len() {
+		if norm.ByteAt(i) == b'/' {
+			lastSlash = i
+		}
+		i += 1
+	}
+	if lastSlash < 0 { return "" }
+	if lastSlash == 0 { return "/" }
+	norm.Slice(0, lastSlash)
+}
+
+fun JoinPath(dir: String, rel: String) -> String {
+	if dir == "" { return rel }
+	if dir == "/" { return "/" + rel }
+	dir + "/" + rel
+}
+
+/// Extracts `"path"` from a `#include "path"` directive line, or `.None` if not a local quoted include.
+fun ParseLocalIncludePath(trimmedLine: String) -> ?String {
+	if !trimmedLine.StartsWith("#") { return .None }
+	let rest = trimmedLine.Slice(1, trimmedLine.Len()).TrimLeft()
+	if !rest.StartsWith("include") { return .None }
+	let after = rest.Slice(7, rest.Len())
+	if after.Len() == 0 { return .None }
+	let first = after.ByteAt(0)
+	if first != b' ' && first != b'\t' && first != b'"' { return .None }
+	let body = after.TrimLeft()
+	if body.Len() < 3 || body.ByteAt(0) != b'"' { return .None }
+	var i: I64 = 1
+	for i < body.Len() && body.ByteAt(i) != b'"' {
+		i += 1
+	}
+	if i >= body.Len() || i <= 1 { return .None }
+	.Some(body.Slice(1, i))
+}
+
+/// Reads a C header file and recursively expands local `#include "..."` directives (relative to the current file or `rootDir`).
+fun ReadHeaderWithIncludes(filePath: String, rootDir: String, visited: Map[String, Bool], depth: I64) -> String ! BindgenError {
+	if depth > 32 { return .Ok("") }
+	let key = NormalizePathKey(filePath)
+	if visited.Has(key) { return .Ok("") }
+	visited.Set(key, true)
+
+	let headerText = match fs.ReadText(filePath) {
+
 		.Ok(s) => s
 		.Err(e) => {
-			return .Err(BindgenError.New("io", "failed to read input header: " + e.message))
+			return .Err(BindgenError.New("io", "failed to read input header '" + filePath + "': " + e.message))
 		}
 	}
-	GenerateFromHeader(headerText, cfg)
+
+	let curDir = DirNameOfPath(filePath)
+	let sb = StringBuilder.New()
+	let lines = headerText.Split("\n")
+	for rawLine in lines {
+		let line = if rawLine.Len() > 0 && rawLine.ByteAt(rawLine.Len() - 1) == b'\r' { rawLine.Slice(0, rawLine.Len() - 1) } else { rawLine }
+		let trimmed = line.Trim()
+		if let .Some(incRel) = ParseLocalIncludePath(trimmed) {
+			let cand1 = NormalizePathKey(JoinPath(curDir, incRel))
+			let cand2 = if rootDir != "" && rootDir != curDir { NormalizePathKey(JoinPath(rootDir, incRel)) } else { "" }
+			var resolved = ""
+			match fs.ReadText(cand1) {
+				.Ok(_) => {
+					resolved = cand1
+				}
+				.Err(_) => {
+					if cand2 != "" {
+						match fs.ReadText(cand2) {
+							.Ok(_) => {
+								resolved = cand2
+							}
+							.Err(_) => {}
+						}
+					}
+				}
+			}
+			if resolved != "" {
+				let expanded = try ReadHeaderWithIncludes(resolved, rootDir, visited, depth + 1)
+				sb.Append(expanded)
+				sb.Append("\n")
+				continue
+			}
+		}
+		sb.Append(line)
+		sb.Append("\n")
+	}
+	.Ok(sb.Build())
+}
+
+fun MergeHeaderIr(dst: HeaderIr, src: HeaderIr) {
+	for c in src.consts {
+		dst.consts.Push(c)
+	}
+	for e in src.enums {
+		dst.enums.Push(e)
+	}
+	for r in src.records {
+		dst.records.Push(r)
+	}
+	for td in src.typedefs {
+		dst.typedefs.Push(td)
+	}
+	for f in src.funcs {
+		dst.funcs.Push(f)
+	}
+}
+
+/// Reads one or more input `.h` or `.json` files (expanding local `#include "..."` for `.h` in built-in mode) and generates Lin FFI bindings.
+pub fun GenerateFromFiles(inputPaths: List[String], cfg: BindgenConfig) -> String ! BindgenError {
+	if inputPaths.Len() == 0 {
+		return .Err(BindgenError.New("cli", "no input files specified"))
+	}
+	// If all inputs are `.json`, parse and merge IRs.
+	var allJson = true
+	for p in inputPaths {
+		if !p.EndsWith(".json") {
+			allJson = false
+			break
+		}
+	}
+	if allJson {
+		let merged = HeaderIr.New()
+		for p in inputPaths {
+			let jsonText = match fs.ReadText(p) {
+				.Ok(s) => s
+				.Err(e) => {
+					return .Err(BindgenError.New("io", "failed to read input JSON: " + e.message))
+				}
+			}
+			let ir = try ParseClangAstJson(jsonText)
+			MergeHeaderIr(merged, ir)
+		}
+		return .Ok(GenerateFromIr(merged, cfg))
+	}
+	if cfg.useClang {
+		let merged = HeaderIr.New()
+		for p in inputPaths {
+			let ir = try RunClangAstDump(p, cfg.clangArgs)
+			MergeHeaderIr(merged, ir)
+		}
+		return .Ok(GenerateFromIr(merged, cfg))
+	}
+	let visited: Map[String, Bool] = [:]
+	let combined = StringBuilder.New()
+	for p in inputPaths {
+		let rootDir = DirNameOfPath(p)
+		let expanded = try ReadHeaderWithIncludes(p, rootDir, visited, 0)
+		combined.Append(expanded)
+		combined.Append("\n")
+	}
+	GenerateFromHeader(combined.Build(), cfg)
+}
+
+/// Reads an input `.h` or `.json` file (or invokes `clang` if `cfg.useClang` is true) and generates Lin FFI bindings.
+pub fun GenerateFromFile(inputPath: String, cfg: BindgenConfig) -> String ! BindgenError {
+	GenerateFromFiles([inputPath], cfg)
 }
 
 /// Parsed CLI invocation options.
 pub struct CliOptions {
 	pub inputPath: String
+	pub inputPaths: List[String]
 	pub outputPath: String
 	pub showHelp: Bool
 	pub showVersion: Bool
@@ -59,7 +233,7 @@ pub struct CliOptions {
 
 /// Returns the formatted CLI help text for `bindgen`.
 pub fun CliHelpText() -> String {
-	"bindgen 0.1.0 - Pure-Lin C header to std.ffi binding generator\n\n" + "Usage:\n" + "  bindgen --input <header.h|ast.json> [options]\n\n" + "Options:\n" + "  -i, --input <path>          Input C header (.h) or Clang AST JSON (.json) file\n" + "  -o, --output <path>         Output .lin file path (defaults to stdout)\n" + "      --mode <static|dynamic> Output mode: static (@Extern) or dynamic (dlopen/LoadLibraryA) [default: static]\n" + "      --lib <name>            Library name for @Extern(..., lib:) or dynamic candidates\n" + "      --libs <c1,c2,...>      Extra comma-separated dynamic library candidate names\n" + "      --env <VAR>             Environment variable override name in dynamic mode (default: LIN_<LIB>_LIB)\n" + "      --allow-prefix <pfx>    Include only symbols starting with prefix (repeatable or comma-separated)\n" + "      --block-prefix <pfx>    Exclude symbols starting with prefix (repeatable or comma-separated)\n" + "      --strip-prefix <pfx>    Strip prefix from generated Lin names (repeatable or comma-separated)\n" + "      --rename <pascal|keep>  Symbol renaming style [default: pascal]\n" + "      --clang                 Invoke `clang -Xclang -ast-dump=json` on C header input\n" + "      --clang-arg <arg>       Extra argument passed to clang (repeatable, e.g. -I/path)\n" + "  -h, --help                  Show this help message\n" + "  -V, --version               Show version\n"
+	"bindgen 0.1.0 - Pure-Lin C header to std.ffi binding generator\n\n" + "Usage:\n" + "  bindgen --input <header.h|ast.json> [options]\n\n" + "Options:\n" + "  -i, --input <path>          Input C header (.h) or Clang AST JSON (.json) file (repeatable; local #include \"...\" expanded)\n" + "  -o, --output <path>         Output .lin file path (defaults to stdout)\n" + "      --mode <static|dynamic> Output mode: static (@Extern) or dynamic (dlopen/LoadLibraryA) [default: static]\n" + "      --lib <name>            Library name for @Extern(..., lib:) or dynamic candidates\n" + "      --libs <c1,c2,...>      Extra comma-separated dynamic library candidate names\n" + "      --env <VAR>             Environment variable override name in dynamic mode (default: LIN_<LIB>_LIB)\n" + "      --allow-prefix <pfx>    Include only symbols starting with prefix (repeatable or comma-separated)\n" + "      --block-prefix <pfx>    Exclude symbols starting with prefix (repeatable or comma-separated)\n" + "      --strip-prefix <pfx>    Strip prefix from generated Lin names (repeatable or comma-separated)\n" + "      --rename <pascal|keep>  Symbol renaming style [default: pascal]\n" + "      --clang                 Invoke `clang -Xclang -ast-dump=json` on C header input\n" + "      --clang-arg <arg>       Extra argument passed to clang (repeatable, e.g. -I/path)\n" + "  -h, --help                  Show this help message\n" + "  -V, --version               Show version\n"
 }
 
 fun PushSplitComma(list: List[String], raw: String) {
@@ -76,6 +250,7 @@ fun PushSplitComma(list: List[String], raw: String) {
 pub fun ParseCliArgs(args: List[String]) -> CliOptions ! BindgenError {
 	var opts = CliOptions{
 		inputPath: ""
+		inputPaths: []
 		outputPath: ""
 		showHelp: false
 		showVersion: false
@@ -98,7 +273,11 @@ pub fun ParseCliArgs(args: List[String]) -> CliOptions ! BindgenError {
 			if i + 1 >= args.Len() {
 				return .Err(BindgenError.New("cli", "missing value for " + arg))
 			}
-			opts.inputPath = args[i + 1]
+			let p = args[i + 1]
+			if opts.inputPath == "" {
+				opts.inputPath = p
+			}
+			opts.inputPaths.Push(p)
 			i += 2
 		} else if arg == "-o" || arg == "--output" {
 			if i + 1 >= args.Len() {
@@ -176,11 +355,12 @@ pub fun ParseCliArgs(args: List[String]) -> CliOptions ! BindgenError {
 			i += 2
 		} else if arg.StartsWith("--") {
 			return .Err(BindgenError.New("cli", "unknown option: " + arg))
-		} else if opts.inputPath == "" {
-			opts.inputPath = arg
-			i += 1
 		} else {
-			return .Err(BindgenError.New("cli", "unexpected positional argument: " + arg))
+			if opts.inputPath == "" {
+				opts.inputPath = arg
+			}
+			opts.inputPaths.Push(arg)
+			i += 1
 		}
 	}
 
@@ -213,12 +393,12 @@ pub fun RunCli(argv: List[String]) -> I64 {
 		os.WriteStdout("bindgen 0.1.0\n")
 		return 0
 	}
-	if opts.inputPath == "" {
+	if opts.inputPaths.Len() == 0 {
 		os.WriteStderr("bindgen[cli]: missing required --input <header.h|ast.json>\n\n" + CliHelpText())
 		return 2
 	}
 
-	let generated = match GenerateFromFile(opts.inputPath, opts.config) {
+	let generated = match GenerateFromFiles(opts.inputPaths, opts.config) {
 
 		.Ok(code) => code
 		.Err(e) => {

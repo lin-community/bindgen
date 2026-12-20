@@ -304,6 +304,8 @@ pub fun ParseClangQualType(qualType: String) -> ^CType {
 		ir: HeaderIr.New()
 		constMap: [:]
 		recordIndex: [:]
+		noiseMacros: [:]
+		typedefMap: [:]
 	}
 	let baseOpt = p.ParseBaseType()
 	let baseTy = match baseOpt {
