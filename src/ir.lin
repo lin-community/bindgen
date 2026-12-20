@@ -109,6 +109,7 @@ pub struct CConst {
 	pub name: String
 	pub value: ConstValue
 	pub isUnsigned: Bool
+	pub isU64: Bool
 }
 
 /// A single enumerator inside a C `enum`.

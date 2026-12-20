@@ -351,3 +351,60 @@ fun TestRaylibAndSdl3HeadersPassLinCheckAndFmt(t: ^testing.Test) {
 	}
 	VerifyGeneratedLinFile(t, linBin, tmpDir + "/sdl3_static.lin", sdlStaticOut)
 }
+
+@Test
+fun TestUnsigned64DefinesAndOsRoutedExtraLibs(t: ^testing.Test) {
+	let hdr = """
+		#define ZSTD_CONTENTSIZE_UNKNOWN (0ULL - 1)
+		#define ZSTD_CONTENTSIZE_ERROR   (0ULL - 2)
+		#define ZSTD_FLAG_64             (1ULL << 40)
+		unsigned long long ZSTD_getFrameContentSize(const void *src, size_t srcSize);
+		"""
+	var cfg = BindgenConfig.Default()
+	cfg.mode = .Dynamic
+	cfg.libName = "zstd"
+	cfg.extraLibs = ["libzstd.so.1", "libzstd.1.dylib", "zstd_custom.dll"]
+	cfg.allowPrefixes = ["ZSTD_"]
+	cfg.stripPrefixes = ["ZSTD_"]
+	cfg.rename = .Pascal
+
+	let out = match GenerateFromHeader(hdr, cfg) {
+
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	t.Assert(out.Contains("pub const CONTENTSIZE_UNKNOWN: U64 = 0xFFFFFFFFFFFFFFFF"))
+	t.Assert(out.Contains("pub const CONTENTSIZE_ERROR: U64 = 0xFFFFFFFFFFFFFFFE"))
+	t.Assert(out.Contains("pub const FLAG_64: U64 = 1099511627776"))
+
+	// Verify per-OS routing of --libs candidates
+	let winIdx = out.IndexOf("if osName == \"windows\"")
+	let macIdx = out.IndexOf("} else if osName == \"macos\"")
+	let linIdx = out.IndexOf("} else {")
+	t.Assert(winIdx >= 0 && macIdx > winIdx && linIdx > macIdx)
+	let winBlock = out.Slice(winIdx, macIdx)
+	let macBlock = out.Slice(macIdx, linIdx)
+	let linBlock = out.Slice(linIdx, out.Len())
+
+	t.Assert(winBlock.Contains("zstd_custom.dll"))
+	t.Assert(!winBlock.Contains("libzstd.so.1"))
+	t.Assert(!winBlock.Contains("libzstd.1.dylib"))
+
+	t.Assert(macBlock.Contains("libzstd.1.dylib"))
+	t.Assert(!macBlock.Contains("libzstd.so.1"))
+	t.Assert(!macBlock.Contains("zstd_custom.dll"))
+
+	t.Assert(linBlock.Contains("libzstd.so.1"))
+	t.Assert(!linBlock.Contains("libzstd.1.dylib"))
+	t.Assert(!linBlock.Contains("zstd_custom.dll"))
+
+	if let .Some(linBin) = FindLinBinary() {
+		let tmpDir = ".lin/tmp/bindgen_verify"
+		_ = fs.EnsureDir(tmpDir)
+		VerifyGeneratedLinFile(t, linBin, tmpDir + "/zstd_u64_dynamic.lin", out)
+	}
+}

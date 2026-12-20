@@ -9,12 +9,23 @@ pub fun ResolveEnvVarName(cfg: BindgenConfig) -> String {
 	"LIN_" + base + "_LIB"
 }
 
+/// Returns `true` if an extra `--libs` candidate belongs to `osName` based on shared library extension.
+fun ExtraLibMatchesOs(cand: String, osName: String) -> Bool {
+	let isDll = cand.EndsWith(".dll") || cand.Contains(".dll.")
+	let isDylib = cand.EndsWith(".dylib") || cand.Contains(".dylib.")
+	let isSo = cand.EndsWith(".so") || cand.Contains(".so.")
+	if isDll { return osName == "windows" }
+	if isDylib { return osName == "macos" }
+	if isSo { return osName == "linux" }
+	true
+}
+
 /// Emits platform-specific default candidate shared library names for `libName`.
 fun EmitPlatformCandidates(sb: StringBuilder, libName: String, extraLibs: List[String]) {
 	let base = if libName.Len() > 0 { libName } else { "native" }
 	sb.Append("\tif osName == \"windows\" {\n")
 	for extra in extraLibs {
-		if extra.Len() > 0 {
+		if extra.Len() > 0 && ExtraLibMatchesOs(extra, "windows") {
 			sb.Append("\t\tAppendUnique(list, \"")
 			sb.Append(EscapeLinString(extra))
 			sb.Append("\")\n")
@@ -28,7 +39,7 @@ fun EmitPlatformCandidates(sb: StringBuilder, libName: String, extraLibs: List[S
 	sb.Append(".dll\")\n")
 	sb.Append("\t} else if osName == \"macos\" || osName == \"darwin\" {\n")
 	for extra in extraLibs {
-		if extra.Len() > 0 {
+		if extra.Len() > 0 && ExtraLibMatchesOs(extra, "macos") {
 			sb.Append("\t\tAppendUnique(list, \"")
 			sb.Append(EscapeLinString(extra))
 			sb.Append("\")\n")
@@ -45,7 +56,7 @@ fun EmitPlatformCandidates(sb: StringBuilder, libName: String, extraLibs: List[S
 	sb.Append(".dylib\")\n")
 	sb.Append("\t} else {\n")
 	for extra in extraLibs {
-		if extra.Len() > 0 {
+		if extra.Len() > 0 && ExtraLibMatchesOs(extra, "linux") {
 			sb.Append("\t\tAppendUnique(list, \"")
 			sb.Append(EscapeLinString(extra))
 			sb.Append("\")\n")

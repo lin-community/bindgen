@@ -29,7 +29,8 @@ pub fun EscapeLinString(s: String) -> String {
 }
 
 /// Chooses an appropriate Lin integer type (`I32`, `I64`, or `U64`) for a C constant value.
-fun ConstIntType(v: I64, isUnsigned: Bool) -> String {
+fun ConstIntType(v: I64, isUnsigned: Bool, isU64: Bool) -> String {
+	if isU64 { return "U64" }
 	if isUnsigned && v < 0 { return "U64" }
 	if v >= -2147483648 && v <= 2147483647 { return "I32" }
 	"I64"
@@ -98,7 +99,7 @@ pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, kno
 		emittedNames.Set(linName, true)
 		match c.value {
 			.Int(v) => {
-				let ty = ConstIntType(v, c.isUnsigned)
+				let ty = ConstIntType(v, c.isUnsigned, c.isU64)
 				sb.Append("pub const ")
 				sb.Append(linName)
 				sb.Append(": ")
@@ -140,7 +141,7 @@ pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, kno
 			let itemName = RenameConst(item.name, cfg)
 			if emittedNames.Has(itemName) { continue }
 			emittedNames.Set(itemName, true)
-			let ty = ConstIntType(item.value, false)
+			let ty = ConstIntType(item.value, false, false)
 			sb.Append("pub const ")
 			sb.Append(itemName)
 			sb.Append(": ")

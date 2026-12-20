@@ -114,6 +114,64 @@ fun ParseCIntLiteral(raw: String) -> ?I64 {
 	.Some(acc as I64)
 }
 
+fun HasUnsigned64Marker(expr: String) -> Bool {
+	if expr.Contains("Uint64") || expr.Contains("uint64_t") || expr.Contains("unsigned long long") {
+		return true
+	}
+	let n = expr.Len()
+	var i: I64 = 0
+	for i < n {
+		if IsDigit(expr.ByteAt(i)) {
+			let start = i
+			for i < n && (IsIdentCont(expr.ByteAt(i)) || expr.ByteAt(i) == b'\'') {
+				i += 1
+			}
+			let lit = expr.Slice(start, i)
+			var uCount: I64 = 0
+			var lCount: I64 = 0
+			var j = lit.Len() - 1
+			for j >= 0 {
+				let c = lit.ByteAt(j)
+				if c == b'u' || c == b'U' {
+					uCount += 1
+					j -= 1
+				} else if c == b'l' || c == b'L' {
+					lCount += 1
+					j -= 1
+				} else {
+					break
+				}
+			}
+			if uCount > 0 && lCount >= 2 { return true }
+		} else {
+			i += 1
+		}
+	}
+	false
+}
+
+fun HasUnsignedMarker(expr: String) -> Bool {
+	if HasUnsigned64Marker(expr) { return true }
+	if expr.Contains("Uint32") || expr.Contains("uint32_t") || expr.Contains("unsigned") {
+		return true
+	}
+	let n = expr.Len()
+	var i: I64 = 0
+	for i < n {
+		if IsDigit(expr.ByteAt(i)) {
+			let start = i
+			for i < n && (IsIdentCont(expr.ByteAt(i)) || expr.ByteAt(i) == b'\'') {
+				i += 1
+			}
+			let lit = expr.Slice(start, i)
+			if HasUnsignedSuffix(lit) { return true }
+		} else {
+			i += 1
+		}
+	}
+	false
+}
+
 fun HasUnsignedSuffix(raw: String) -> Bool {
 	var i = raw.Len() - 1
 	for i >= 0 {
@@ -640,11 +698,21 @@ fun PreprocessHeader(rawSrc: String) -> PreprocResult {
 				if valRaw.Len() == 0 { continue }
 				if valRaw.ByteAt(0) == b'"' && valRaw.Len() >= 2 && valRaw.ByteAt(valRaw.Len() - 1) == b'"' {
 					let inner = UnescapeCString(valRaw.Slice(1, valRaw.Len() - 1))
-					consts.Push(CConst{ name: name; value: .Str(inner); isUnsigned: false })
+					consts.Push(CConst{
+						name: name
+						value: .Str(inner)
+						isUnsigned: false
+						isU64: false
+					})
 				} else {
 					if let .Some(v) = EvalCConstExpr(valRaw, constMap) {
 						constMap.Set(name, v)
-						consts.Push(CConst{ name: name; value: .Int(v); isUnsigned: HasUnsignedSuffix(valRaw) })
+						consts.Push(CConst{
+							name: name
+							value: .Int(v)
+							isUnsigned: HasUnsignedMarker(valRaw)
+							isU64: HasUnsigned64Marker(valRaw)
+						})
 					}
 				}
 			}
