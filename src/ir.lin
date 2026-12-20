@@ -117,6 +117,8 @@ pub struct CConst {
 pub struct CEnumItem {
 	pub name: String
 	pub value: I64
+	pub isUnsigned: Bool = false
+	pub isU64: Bool = false
 }
 
 /// A C `enum` declaration (named or anonymous).

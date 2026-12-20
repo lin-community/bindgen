@@ -195,16 +195,28 @@ pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, kno
 		sb.Append("\n")
 	}
 
-	// 2. Enums (type alias to I32 + constants)
+	// 2. Enums (type alias + constants)
 	for en in ir.enums {
 		var wroteEnumBlock = false
 		if en.name.Len() > 0 && ShouldInclude(en.name, cfg) {
 			let linName = knownTypes.GetOr(en.name, RenameType(en.name, cfg))
 			if !emittedNames.Has(linName) {
 				emittedNames.Set(linName, true)
+				var enumTy = "I32"
+				for item in en.items {
+					if item.isU64 || item.isUnsigned && item.value < 0 {
+						enumTy = "U64"
+						break
+					}
+					if item.value < -2147483648 || item.value > 2147483647 {
+						enumTy = "I64"
+					}
+				}
 				sb.Append("pub type ")
 				sb.Append(linName)
-				sb.Append(" = I32\n")
+				sb.Append(" = ")
+				sb.Append(enumTy)
+				sb.Append("\n")
 				wroteEnumBlock = true
 			}
 		}
@@ -214,7 +226,7 @@ pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, kno
 			if seenEnumRaw.Has(rawKey) { continue }
 			seenEnumRaw.Set(rawKey, true)
 			let itemName = AllocUniqueNameAvoiding(emittedNames, reservedTypes, RenameConst(item.name, cfg))
-			let ty = ConstIntType(item.value, false, false)
+			let ty = ConstIntType(item.value, item.isUnsigned, item.isU64)
 			sb.Append("pub const ")
 			sb.Append(itemName)
 			sb.Append(": ")
