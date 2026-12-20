@@ -538,3 +538,66 @@ fun TestLongDoubleBitfieldsAndAnonymousUnionLayout(t: ^testing.Test) {
 		.Err(e) => t.Assert(e.message.Contains("long double"))
 	}
 }
+
+@Test
+fun TestHugeEnumAndMacroOverflowErrors(t: ^testing.Test) {
+	let validHdr = "enum E { A = 1, BIG = 18446744073709551615, HEX = 0xFFFFFFFFFFFFFFFFULL };"
+	let ir = match ParseCHeader(validHdr) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ParseCHeader failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(ir.enums.Len(), 1)
+	t.Equal(ir.enums[0].items.Len(), 3)
+	t.Equal(ir.enums[0].items[0].value, 1)
+	t.Assert(!ir.enums[0].items[0].isUnsigned && !ir.enums[0].items[0].isU64)
+	t.Equal(ir.enums[0].items[1].value, -1)
+	t.Assert(ir.enums[0].items[1].isUnsigned && ir.enums[0].items[1].isU64)
+	t.Equal(ir.enums[0].items[2].value, -1)
+	t.Assert(ir.enums[0].items[2].isUnsigned && ir.enums[0].items[2].isU64)
+
+	var cfg = BindgenConfig.Default()
+	cfg.mode = .Static
+	let out = match GenerateFromHeader(validHdr, cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(out.Contains("pub type E = U64"))
+	t.Assert(out.Contains("pub const A: I32 = 1"))
+	t.Assert(out.Contains("pub const BIG: U64 = 0xFFFFFFFFFFFFFFFF"))
+	t.Assert(out.Contains("pub const HEX: U64 = 0xFFFFFFFFFFFFFFFF"))
+
+	// Explicit enum overflow must be an error, not a silently retained/zero value.
+	match ParseCHeader("enum E { A = 1, OVER = 18446744073709551616, NEXT };") {
+		.Ok(_) => t.Error("expected enum overflow error")
+		.Err(e) => t.Assert(e.message.Contains("overflow"))
+	}
+	// Implicit auto-increment past U64 max must also be an error.
+	match ParseCHeader("enum E { BIG = 18446744073709551615, NEXT };") {
+		.Ok(_) => t.Error("expected implicit enum increment overflow error")
+		.Err(e) => t.Assert(e.message.Contains("overflow"))
+	}
+	// Huge #define overflow must be reported, not silently dropped.
+	match ParseCHeader("#define BIG_OVER 18446744073709551616\n") {
+		.Ok(_) => t.Error("expected macro overflow error")
+		.Err(e) => t.Assert(e.message.Contains("overflow"))
+	}
+	match ParseCHeader("static const unsigned long long X = 18446744073709551616;\n") {
+		.Ok(_) => t.Error("expected static const overflow error")
+		.Err(e) => t.Assert(e.message.Contains("overflow"))
+	}
+	// Valid U64-max #define still parses as U64.
+	let okMacro = match GenerateFromHeader("#define BIG_OK 18446744073709551615\n", cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(okMacro.Contains("pub const BIG_OK: U64 = 0xFFFFFFFFFFFFFFFF"))
+}

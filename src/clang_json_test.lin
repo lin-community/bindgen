@@ -2,6 +2,79 @@
 
 import std.testing
 
+const CLANG_ANON_AND_ENUM_JSON: String = """
+	{
+	  "kind": "TranslationUnitDecl",
+	  "inner": [
+	    {
+	      "kind": "RecordDecl",
+	      "tagUsed": "struct",
+	      "name": "S",
+	      "completeDefinition": true,
+	      "inner": [
+	        { "kind": "FieldDecl", "name": "tag", "type": { "qualType": "int" } },
+	        {
+	          "kind": "RecordDecl",
+	          "tagUsed": "union",
+	          "name": "",
+	          "completeDefinition": true,
+	          "inner": [
+	            { "kind": "FieldDecl", "name": "i", "type": { "qualType": "int" } },
+	            { "kind": "FieldDecl", "name": "f", "type": { "qualType": "float" } }
+	          ]
+	        },
+	        { "kind": "FieldDecl", "name": "", "type": { "qualType": "union S::(anonymous at /tmp/anon.h:1:21)" } },
+	        { "kind": "IndirectFieldDecl", "name": "i" },
+	        { "kind": "IndirectFieldDecl", "name": "f" },
+	        { "kind": "FieldDecl", "name": "tail", "type": { "qualType": "int" } }
+	      ]
+	    },
+	    {
+	      "kind": "RecordDecl",
+	      "tagUsed": "struct",
+	      "name": "T",
+	      "completeDefinition": true,
+	      "inner": [
+	        { "kind": "FieldDecl", "name": "a", "type": { "qualType": "int" } },
+	        {
+	          "kind": "RecordDecl",
+	          "tagUsed": "struct",
+	          "name": "",
+	          "completeDefinition": true,
+	          "inner": [
+	            { "kind": "FieldDecl", "name": "x", "type": { "qualType": "int" } },
+	            { "kind": "FieldDecl", "name": "y", "type": { "qualType": "float" } }
+	          ]
+	        },
+	        { "kind": "FieldDecl", "name": "inner", "type": { "qualType": "struct (unnamed struct at /tmp/anon.h:2:19)" } },
+	        { "kind": "FieldDecl", "name": "b", "type": { "qualType": "int" } }
+	      ]
+	    },
+	    {
+	      "kind": "EnumDecl",
+	      "name": "E",
+	      "inner": [
+	        {
+	          "kind": "EnumConstantDecl",
+	          "name": "A",
+	          "inner": [
+	            { "kind": "ConstantExpr", "value": "1", "type": { "qualType": "int" } }
+	          ]
+	        },
+	        {
+	          "kind": "EnumConstantDecl",
+	          "name": "BIG",
+	          "type": { "qualType": "unsigned long" },
+	          "inner": [
+	            { "kind": "ConstantExpr", "value": "18446744073709551615", "type": { "qualType": "unsigned long long" } }
+	          ]
+	        }
+	      ]
+	    }
+	  ]
+	}
+	"""
+
 const CLANG_AST_FIXTURE: String = """
 	{
 	  "id": "0x100",
@@ -212,5 +285,85 @@ fun TestClangJsonUnicodeEscapesAndBitfields(t: ^testing.Test) {
 	match GenerateFromClangJson(ldJson, BindgenConfig.Default()) {
 		.Ok(_) => t.Error("expected unsupported long double error from Clang JSON")
 		.Err(e) => t.Assert(e.message.Contains("long double"))
+	}
+}
+
+@Test
+fun TestClangJsonAnonymousNestedRecordsAndHugeEnums(t: ^testing.Test) {
+	let ir = match ParseClangAstJson(CLANG_ANON_AND_ENUM_JSON) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ParseClangAstJson failed: " + e.ToString())
+			return
+		}
+	}
+	var foundS = false
+	var foundT = false
+	var foundAnonUnion = false
+	var foundAnonStruct = false
+	for rec in ir.records {
+		if rec.name == "S" {
+			foundS = true
+			t.Equal(rec.fields.Len(), 3)
+			t.Equal(rec.fields[0].name, "tag")
+			t.Equal(rec.fields[2].name, "tail")
+			match *rec.fields[1].ty {
+				.Named(n) => t.Assert(n.StartsWith("__anon_"))
+				_ => t.Fail("S anonymous union field must reference synthetic record")
+			}
+		}
+		if rec.name == "T" {
+			foundT = true
+			t.Equal(rec.fields.Len(), 3)
+			t.Equal(rec.fields[1].name, "inner")
+			match *rec.fields[1].ty {
+				.Named(n) => t.Assert(n.StartsWith("__anon_"))
+				_ => t.Fail("T inline anonymous struct field must reference synthetic record")
+			}
+		}
+		if rec.name.StartsWith("__anon_") && rec.isUnion && rec.fields.Len() == 2 {
+			foundAnonUnion = true
+			t.Equal(rec.fields[0].name, "i")
+			t.Equal(rec.fields[1].name, "f")
+		}
+		if rec.name.StartsWith("__anon_") && !rec.isUnion && rec.fields.Len() == 2 {
+			foundAnonStruct = true
+			t.Equal(rec.fields[0].name, "x")
+			t.Equal(rec.fields[1].name, "y")
+		}
+	}
+	t.Assert(foundS && foundT && foundAnonUnion && foundAnonStruct)
+
+	t.Equal(ir.enums.Len(), 1)
+	t.Equal(ir.enums[0].items.Len(), 2)
+	t.Equal(ir.enums[0].items[0].value, 1)
+	t.Assert(!ir.enums[0].items[0].isUnsigned && !ir.enums[0].items[0].isU64)
+	t.Equal(ir.enums[0].items[1].value, -1)
+	t.Assert(ir.enums[0].items[1].isUnsigned && ir.enums[0].items[1].isU64)
+
+	var cfg = BindgenConfig.Default()
+	cfg.mode = .Static
+	let out = match GenerateFromClangJson(CLANG_ANON_AND_ENUM_JSON, cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(out.Contains("@Union"))
+	t.Assert(out.Contains("pub tail: I32"))
+	t.Assert(out.Contains("pub inner:"))
+	t.Assert(out.Contains("pub type E = U64"))
+	t.Assert(out.Contains("pub const BIG: U64 = 0xFFFFFFFFFFFFFFFF"))
+
+	let overflowJson = "{\"kind\":\"TranslationUnitDecl\",\"inner\":[{\"kind\":\"EnumDecl\",\"name\":\"O\",\"inner\":[{\"kind\":\"EnumConstantDecl\",\"name\":\"OVER\",\"inner\":[{\"kind\":\"ConstantExpr\",\"value\":\"18446744073709551616\"}]}]}]}"
+	match ParseClangAstJson(overflowJson) {
+		.Ok(_) => t.Error("expected Clang JSON enum overflow error")
+		.Err(e) => t.Assert(e.message.Contains("overflow"))
+	}
+	let implicitOverflowJson = "{\"kind\":\"TranslationUnitDecl\",\"inner\":[{\"kind\":\"EnumDecl\",\"name\":\"O\",\"inner\":[{\"kind\":\"EnumConstantDecl\",\"name\":\"BIG\",\"inner\":[{\"kind\":\"ConstantExpr\",\"value\":\"18446744073709551615\"}]},{\"kind\":\"EnumConstantDecl\",\"name\":\"NEXT\"}]}]}"
+	match ParseClangAstJson(implicitOverflowJson) {
+		.Ok(_) => t.Error("expected Clang JSON implicit enum increment overflow error")
+		.Err(e) => t.Assert(e.message.Contains("overflow"))
 	}
 }
