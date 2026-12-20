@@ -1,0 +1,170 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestCParserDefinesAndExpressions(t: ^testing.Test) {
+	let hdr = """
+		#ifndef SAMPLE_H
+		#define SAMPLE_H
+
+		/* Block comment with #define IGNORED 1 */
+		// Line comment with #define IGNORED2 2
+		#define VERSION_MAJOR 1
+		#define VERSION_MINOR 5
+		#define VERSION_PATCH 6
+		#define VERSION_NUM (VERSION_MAJOR * 10000 + VERSION_MINOR * 100 + VERSION_PATCH)
+		#define VERSION_STR "1.5.6"
+		#define FLAG_READ   (1 << 0)
+		#define FLAG_WRITE  (1 << 1)
+		#define FLAG_RW     (FLAG_READ | FLAG_WRITE)
+		#define HEX_MASK    0x00FFu
+		#define NEG_ERR     (-42)
+		#define CAST_FLAG   ((Uint32)0x00000020u)
+		#define FUNC_MACRO(x) ((x) + 1)
+
+		#ifdef __cplusplus
+		extern "C" {
+		#define CPP_ONLY 999
+		#endif
+
+		#if 0
+		#define DISABLED_CONST 1234
+		#endif
+
+		#ifdef __cplusplus
+		}
+		#endif
+		#endif
+		"""
+
+	let ir = match ParseCHeader(hdr) {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ParseCHeader failed: " + e.ToString())
+			return
+		}
+	}
+
+	let found: Map[String, I64] = [:]
+	var versionStr = ""
+	for c in ir.consts {
+		match c.value {
+			.Int(v) => found.Set(c.name, v)
+			.Str(s) => {
+				if c.name == "VERSION_STR" {
+					versionStr = s
+				}
+			}
+		}
+	}
+
+	t.Equal(found.Get("VERSION_NUM") ?? -1, 10506)
+	t.Equal(versionStr, "1.5.6")
+	t.Equal(found.Get("FLAG_READ") ?? -1, 1)
+	t.Equal(found.Get("FLAG_WRITE") ?? -1, 2)
+	t.Equal(found.Get("FLAG_RW") ?? -1, 3)
+	t.Equal(found.Get("HEX_MASK") ?? -1, 255)
+	t.Equal(found.Get("NEG_ERR") ?? 0, -42)
+	t.Equal(found.Get("CAST_FLAG") ?? -1, 32)
+	t.Assert(!found.Has("FUNC_MACRO"))
+	t.Assert(!found.Has("CPP_ONLY"))
+	t.Assert(!found.Has("DISABLED_CONST"))
+	t.Assert(!found.Has("IGNORED"))
+	t.Assert(!found.Has("IGNORED2"))
+}
+
+@Test
+fun TestCParserEnumsStructsUnionsOpaquesAndFuncPtrs(t: ^testing.Test) {
+	let hdr = """
+		extern "C" {
+		typedef enum LogLevel {
+			LOG_TRACE = -1,
+			LOG_DEBUG,
+			LOG_INFO = 1 << 2,
+			LOG_WARN = LOG_INFO | 1
+		} LogLevel;
+
+		enum {
+			ANON_A = 10,
+			ANON_B
+		};
+
+		struct OpaqueCtx;
+		typedef struct OpaqueCtx OpaqueCtx;
+		typedef struct OpaqueCtx *OpaqueHandle;
+
+		typedef struct Color {
+			unsigned char r, g, b, a;
+		} Color;
+
+		typedef struct Matrix4 {
+			float m[16];
+			char name[64];
+			void (*onUpdate)(OpaqueCtx *ctx, int code);
+		} Matrix4;
+
+		typedef union ValueUnion {
+			int i;
+			float f;
+			void *ptr;
+		} ValueUnion;
+
+		typedef int (*CompareFn)(const void *a, const void *b);
+
+		RLAPI void InitWindow(int width, int height, const char *title);
+		extern SDL_DECLSPEC OpaqueCtx * SDLCALL SDL_CreateCtx(const char *name, CompareFn cmp);
+		ZSTDLIB_API size_t ZSTD_compress(void *dst, size_t dstCapacity, const void *src, size_t srcSize, int compressionLevel);
+		ZSTD_DEPRECATED("use newer") ZSTDLIB_API unsigned ZSTD_versionNumber(void);
+		int printf_like(const char *fmt, ...);
+		static inline int HelperInline(int x) { return x + 1; }
+		}
+		"""
+
+	let ir = match ParseCHeader(hdr) {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ParseCHeader failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Enums
+	t.Equal(ir.enums.Len(), 2)
+	t.Equal(ir.enums[0].name, "LogLevel")
+	t.Equal(ir.enums[0].items.Len(), 4)
+	t.Equal(ir.enums[0].items[0].value, -1)
+	t.Equal(ir.enums[0].items[1].value, 0)
+	t.Equal(ir.enums[0].items[2].value, 4)
+	t.Equal(ir.enums[0].items[3].value, 5)
+	t.Equal(ir.enums[1].items.Len(), 2)
+	t.Equal(ir.enums[1].items[0].value, 10)
+	t.Equal(ir.enums[1].items[1].value, 11)
+
+	// Records: OpaqueCtx (opaque), Color (4 fields), Matrix4 (3 fields), ValueUnion (union, 3 fields)
+	t.Equal(ir.records.Len(), 4)
+	t.Equal(ir.records[0].name, "OpaqueCtx")
+	t.Assert(ir.records[0].isOpaque)
+	t.Equal(ir.records[1].name, "Color")
+	t.Equal(ir.records[1].fields.Len(), 4)
+	t.Equal(ir.records[2].name, "Matrix4")
+	t.Equal(ir.records[2].fields.Len(), 3)
+	t.Equal(ir.records[3].name, "ValueUnion")
+	t.Assert(ir.records[3].isUnion)
+	t.Equal(ir.records[3].fields.Len(), 3)
+
+	// Functions: 5 prototypes (HelperInline skipped!)
+	t.Equal(ir.funcs.Len(), 5)
+	t.Equal(ir.funcs[0].name, "InitWindow")
+	t.Equal(ir.funcs[0].params.Len(), 3)
+	t.Equal(ir.funcs[1].name, "SDL_CreateCtx")
+	t.Equal(ir.funcs[1].params.Len(), 2)
+	t.Equal(ir.funcs[2].name, "ZSTD_compress")
+	t.Equal(ir.funcs[2].params.Len(), 5)
+	t.Equal(ir.funcs[3].name, "ZSTD_versionNumber")
+	t.Equal(ir.funcs[3].params.Len(), 0)
+	t.Equal(ir.funcs[4].name, "printf_like")
+	t.Assert(ir.funcs[4].isVariadic)
+}

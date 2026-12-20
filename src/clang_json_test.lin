@@ -1,0 +1,194 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+const CLANG_AST_FIXTURE: String = """
+	{
+	  "id": "0x100",
+	  "kind": "TranslationUnitDecl",
+	  "inner": [
+	    {
+	      "id": "0x101",
+	      "kind": "TypedefDecl",
+	      "name": "__builtin_va_list",
+	      "isImplicit": true,
+	      "type": { "qualType": "char *" }
+	    },
+	    {
+	      "id": "0x102",
+	      "kind": "LinkageSpecDecl",
+	      "language": "C",
+	      "inner": [
+	        {
+	          "id": "0x103",
+	          "kind": "RecordDecl",
+	          "tagUsed": "struct",
+	          "name": "DemoCtx"
+	        },
+	        {
+	          "id": "0x104",
+	          "kind": "RecordDecl",
+	          "tagUsed": "struct",
+	          "name": "DemoVec",
+	          "completeDefinition": true,
+	          "inner": [
+	            { "id": "0x105", "kind": "FieldDecl", "name": "x", "type": { "qualType": "float" } },
+	            { "id": "0x106", "kind": "FieldDecl", "name": "y", "type": { "qualType": "float" } },
+	            { "id": "0x107", "kind": "FieldDecl", "name": "label", "type": { "qualType": "char[32]" } }
+	          ]
+	        },
+	        {
+	          "id": "0x108",
+	          "kind": "RecordDecl",
+	          "tagUsed": "union",
+	          "name": "DemoData",
+	          "completeDefinition": true,
+	          "inner": [
+	            { "id": "0x109", "kind": "FieldDecl", "name": "asInt", "type": { "qualType": "int" } },
+	            { "id": "0x10a", "kind": "FieldDecl", "name": "asFloat", "type": { "qualType": "float" } }
+	          ]
+	        },
+	        {
+	          "id": "0x10b",
+	          "kind": "EnumDecl",
+	          "name": "DemoStatus",
+	          "inner": [
+	            {
+	              "id": "0x10c",
+	              "kind": "EnumConstantDecl",
+	              "name": "DEMO_ERR",
+	              "inner": [
+	                {
+	                  "id": "0x10d",
+	                  "kind": "UnaryOperator",
+	                  "opcode": "-",
+	                  "inner": [
+	                    { "id": "0x10e", "kind": "IntegerLiteral", "value": "1" }
+	                  ]
+	                }
+	              ]
+	            },
+	            {
+	              "id": "0x10f",
+	              "kind": "EnumConstantDecl",
+	              "name": "DEMO_OK"
+	            },
+	            {
+	              "id": "0x110",
+	              "kind": "EnumConstantDecl",
+	              "name": "DEMO_BUSY",
+	              "inner": [
+	                { "id": "0x111", "kind": "ConstantExpr", "value": "16" }
+	              ]
+	            }
+	          ]
+	        },
+	        {
+	          "id": "0x112",
+	          "kind": "TypedefDecl",
+	          "name": "DemoCallback",
+	          "type": { "qualType": "void (*)(int, const char *)" }
+	        },
+	        {
+	          "id": "0x113",
+	          "kind": "FunctionDecl",
+	          "name": "demo_create",
+	          "type": { "qualType": "struct DemoCtx *(const char *, DemoCallback)" },
+	          "inner": [
+	            { "id": "0x114", "kind": "ParmVarDecl", "name": "name", "type": { "qualType": "const char *" } },
+	            { "id": "0x115", "kind": "ParmVarDecl", "name": "cb", "type": { "qualType": "DemoCallback" } }
+	          ]
+	        },
+	        {
+	          "id": "0x116",
+	          "kind": "FunctionDecl",
+	          "name": "demo_inline_skip",
+	          "storageClass": "static",
+	          "type": { "qualType": "int (void)" },
+	          "inner": [
+	            { "id": "0x117", "kind": "CompoundStmt" }
+	          ]
+	        }
+	      ]
+	    }
+	  ]
+	}
+	"""
+
+@Test
+fun TestClangAstJsonParserOffline(t: ^testing.Test) {
+	let ir = match ParseClangAstJson(CLANG_AST_FIXTURE) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ParseClangAstJson failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Implicit __builtin_va_list skipped; DemoCallback kept
+	t.Equal(ir.typedefs.Len(), 1)
+	t.Equal(ir.typedefs[0].name, "DemoCallback")
+
+	// Records: DemoCtx (opaque), DemoVec (struct, 3 fields), DemoData (union, 2 fields)
+	t.Equal(ir.records.Len(), 3)
+	t.Equal(ir.records[0].name, "DemoCtx")
+	t.Assert(ir.records[0].isOpaque)
+	t.Equal(ir.records[1].name, "DemoVec")
+	t.Equal(ir.records[1].fields.Len(), 3)
+	t.Equal(ir.records[2].name, "DemoData")
+	t.Assert(ir.records[2].isUnion)
+	t.Equal(ir.records[2].fields.Len(), 2)
+
+	// Enum: DemoStatus with -1, 0, 16
+	t.Equal(ir.enums.Len(), 1)
+	t.Equal(ir.enums[0].name, "DemoStatus")
+	t.Equal(ir.enums[0].items.Len(), 3)
+	t.Equal(ir.enums[0].items[0].value, -1)
+	t.Equal(ir.enums[0].items[1].value, 0)
+	t.Equal(ir.enums[0].items[2].value, 16)
+
+	// Function: demo_create (demo_inline_skip excluded)
+	t.Equal(ir.funcs.Len(), 1)
+	t.Equal(ir.funcs[0].name, "demo_create")
+	t.Equal(ir.funcs[0].params.Len(), 2)
+}
+
+@Test
+fun TestClangAstJsonCodegenBothModes(t: ^testing.Test) {
+	var staticCfg = BindgenConfig.Default()
+	staticCfg.mode = .Static
+	staticCfg.libName = "demo"
+	let staticCode = match GenerateFromClangJson(CLANG_AST_FIXTURE, staticCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(staticCode.Contains("@ReprC\npub struct DemoVec"))
+	t.Assert(staticCode.Contains("pub label: Array[U8, 32]"))
+	t.Assert(staticCode.Contains("""
+		@ReprC
+		@Union
+		pub struct DemoData
+		"""))
+	t.Assert(staticCode.Contains("pub type DemoCtx = ffi.CVoid"))
+	t.Assert(staticCode.Contains("pub type DemoCallback = ?ffi.CFunc[(I32, ?*U8) -> Unit]"))
+	t.Assert(staticCode.Contains("@Extern(\"demo_create\", lib: \"demo\")"))
+	t.Assert(staticCode.Contains("pub fun DemoCreate(name: ?*U8, cb: DemoCallback) -> ?*DemoCtx"))
+
+	var dynCfg = BindgenConfig.Default()
+	dynCfg.mode = .Dynamic
+	dynCfg.libName = "demo"
+	let dynCode = match GenerateFromClangJson(CLANG_AST_FIXTURE, dynCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(dynCode.Contains("pub struct Api {"))
+	t.Assert(dynCode.Contains("demoCreate: ffi.CFunc[(?*U8, DemoCallback) -> ?*DemoCtx]"))
+	t.Assert(dynCode.Contains("LIN_DEMO_LIB"))
+	t.Assert(dynCode.Contains("pub fun DemoCreate(self, name: ?*U8, cb: DemoCallback) -> ?*DemoCtx"))
+}

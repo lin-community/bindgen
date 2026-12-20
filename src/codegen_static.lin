@@ -1,0 +1,305 @@
+//! Static FFI code generator (`--mode static`) and shared type/constant/struct emission helpers.
+
+import std.strings
+
+/// Escapes a string value for embedding in a Lin double-quoted string literal.
+pub fun EscapeLinString(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'"' {
+			sb.Append("\\\"")
+		} else if b == b'\\' {
+			sb.Append("\\\\")
+		} else if b == b'\n' {
+			sb.Append("\\n")
+		} else if b == b'\r' {
+			sb.Append("\\r")
+		} else if b == b'\t' {
+			sb.Append("\\t")
+		} else if b == b'$' {
+			sb.Append("\\$")
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Chooses an appropriate Lin integer type (`I32`, `I64`, or `U64`) for a C constant value.
+fun ConstIntType(v: I64, isUnsigned: Bool) -> String {
+	if isUnsigned && v < 0 { return "U64" }
+	if v >= -2147483648 && v <= 2147483647 { return "I32" }
+	"I64"
+}
+
+/// Formats an integer literal matching `ty` (`I32`, `I64`, or `U64`).
+fun FormatConstIntVal(v: I64, ty: String) -> String {
+	if ty == "U64" && v < 0 {
+		// Emit as hex literal to avoid signed-to-unsigned negative overflow
+		let u = v as U64
+		return FormatU64Hex(u)
+	}
+	I64ToString(v)
+}
+
+fun FormatU64Hex(u: U64) -> String {
+	let hex = "0123456789ABCDEF"
+	let sb = StringBuilder.New()
+	sb.Append("0x")
+	var shift: I64 = 60
+	var started = false
+	for shift >= 0 {
+		let nibble = (u >> shift as U64 & 0xF) as I64
+		if nibble != 0 || started || shift == 0 {
+			started = true
+			sb.AppendByte(hex.ByteAt(nibble))
+		}
+		shift -= 4
+	}
+	sb.Build()
+}
+
+/// Builds a map from raw C type names (records, named enums, typedefs) to emitted Lin type names.
+pub fun BuildKnownTypeMap(ir: HeaderIr, cfg: BindgenConfig) -> Map[String, String] {
+	let known: Map[String, String] = [:]
+	for rec in ir.records {
+		if rec.name.Len() == 0 { continue }
+		if !ShouldInclude(rec.name, cfg) { continue }
+		known.Set(rec.name, RenameType(rec.name, cfg))
+	}
+	for en in ir.enums {
+		if en.name.Len() == 0 { continue }
+		if !ShouldInclude(en.name, cfg) { continue }
+		if !known.Has(en.name) {
+			known.Set(en.name, RenameType(en.name, cfg))
+		}
+	}
+	for td in ir.typedefs {
+		if td.name.Len() == 0 { continue }
+		if !ShouldInclude(td.name, cfg) { continue }
+		if !known.Has(td.name) {
+			known.Set(td.name, RenameType(td.name, cfg))
+		}
+	}
+	known
+}
+
+/// Emits constants, enum constants, type aliases, opaque handles, structs, and unions into `sb`.
+pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, knownTypes: Map[String, String], emittedNames: Map[String, Bool]) {
+	// 1. #define constants
+	var wroteConsts = false
+	for c in ir.consts {
+		if c.name.Len() == 0 || !ShouldInclude(c.name, cfg) { continue }
+		let linName = RenameConst(c.name, cfg)
+		if emittedNames.Has(linName) { continue }
+		emittedNames.Set(linName, true)
+		match c.value {
+			.Int(v) => {
+				let ty = ConstIntType(v, c.isUnsigned)
+				sb.Append("pub const ")
+				sb.Append(linName)
+				sb.Append(": ")
+				sb.Append(ty)
+				sb.Append(" = ")
+				sb.Append(FormatConstIntVal(v, ty))
+				sb.Append("\n")
+				wroteConsts = true
+			}
+			.Str(s) => {
+				sb.Append("pub const ")
+				sb.Append(linName)
+				sb.Append(": String = \"")
+				sb.Append(EscapeLinString(s))
+				sb.Append("\"\n")
+				wroteConsts = true
+			}
+		}
+	}
+	if wroteConsts {
+		sb.Append("\n")
+	}
+
+	// 2. Enums (type alias to I32 + constants)
+	for en in ir.enums {
+		var wroteEnumBlock = false
+		if en.name.Len() > 0 && ShouldInclude(en.name, cfg) {
+			let linName = RenameType(en.name, cfg)
+			if !emittedNames.Has(linName) {
+				emittedNames.Set(linName, true)
+				sb.Append("pub type ")
+				sb.Append(linName)
+				sb.Append(" = I32\n")
+				wroteEnumBlock = true
+			}
+		}
+		for item in en.items {
+			if item.name.Len() == 0 || !ShouldInclude(item.name, cfg) { continue }
+			let itemName = RenameConst(item.name, cfg)
+			if emittedNames.Has(itemName) { continue }
+			emittedNames.Set(itemName, true)
+			let ty = ConstIntType(item.value, false)
+			sb.Append("pub const ")
+			sb.Append(itemName)
+			sb.Append(": ")
+			sb.Append(ty)
+			sb.Append(" = ")
+			sb.Append(FormatConstIntVal(item.value, ty))
+			sb.Append("\n")
+			wroteEnumBlock = true
+		}
+		if wroteEnumBlock {
+			sb.Append("\n")
+		}
+	}
+
+	// 3. Structs, Unions, and Opaque handles
+	for rec in ir.records {
+		if rec.name.Len() == 0 || !ShouldInclude(rec.name, cfg) { continue }
+		let linName = RenameType(rec.name, cfg)
+		if emittedNames.Has(linName) { continue }
+		emittedNames.Set(linName, true)
+
+		if rec.isOpaque || rec.fields.Len() == 0 {
+			sb.Append("pub type ")
+			sb.Append(linName)
+			sb.Append(" = ffi.CVoid\n\n")
+			continue
+		}
+
+		sb.Append("@ReprC\n")
+		if rec.isUnion {
+			sb.Append("@Union\n")
+		}
+		sb.Append("pub struct ")
+		sb.Append(linName)
+		sb.Append(" {\n")
+		let usedFields: Map[String, Bool] = [:]
+		var fi: I64 = 0
+		for f in rec.fields {
+			var fName = RenameField(f.name, cfg)
+			if usedFields.Has(fName) {
+				fName = fName + "_" + I64ToString(fi)
+			}
+			usedFields.Set(fName, true)
+			let fTy = MapValueCType(*f.ty, knownTypes)
+			sb.Append("\tpub ")
+			sb.Append(fName)
+			sb.Append(": ")
+			sb.Append(fTy)
+			sb.Append("\n")
+			fi += 1
+		}
+		sb.Append("}\n\n")
+	}
+
+	// 4. Typedefs
+	var wroteTypedefs = false
+	for td in ir.typedefs {
+		if td.name.Len() == 0 || !ShouldInclude(td.name, cfg) { continue }
+		let linName = RenameType(td.name, cfg)
+		if emittedNames.Has(linName) { continue }
+		let targetStr = MapCType(*td.target, false, knownTypes)
+		// Avoid self-alias cycle (`pub type Foo = Foo`)
+		if targetStr == linName { continue }
+		emittedNames.Set(linName, true)
+		sb.Append("pub type ")
+		sb.Append(linName)
+		sb.Append(" = ")
+		sb.Append(targetStr)
+		sb.Append("\n")
+		wroteTypedefs = true
+	}
+	if wroteTypedefs {
+		sb.Append("\n")
+	}
+}
+
+/// A mapped Lin parameter name and type pair.
+pub struct MappedParam {
+	pub name: String
+	pub ty: String
+}
+
+/// Builds a deduplicated list of mapped parameters for a function declaration.
+pub fun BuildFuncParams(fn: CFuncDecl, knownTypes: Map[String, String], cfg: BindgenConfig) -> List[MappedParam] {
+	let out: List[MappedParam] = []
+	let used: Map[String, Bool] = [:]
+	var i: I64 = 0
+	for p in fn.params {
+		var pName = RenameParam(p.name, i, cfg)
+		if used.Has(pName) {
+			pName = pName + "_" + I64ToString(i)
+		}
+		used.Set(pName, true)
+		let pTy = MapValueCType(*p.ty, knownTypes)
+		out.Push(MappedParam{ name: pName; ty: pTy })
+		i += 1
+	}
+	out
+}
+
+/// Generates static Lin FFI bindings (`@ReprC`, constants, `@Extern(...) fun ...`) from `ir`.
+pub fun GenerateStatic(ir: HeaderIr, cfg: BindgenConfig) -> String {
+	let knownTypes = BuildKnownTypeMap(ir, cfg)
+	let emittedNames: Map[String, Bool] = [:]
+
+	let body = StringBuilder.New()
+	EmitSharedDecls(body, ir, cfg, knownTypes, emittedNames)
+
+	for fn in ir.funcs {
+		if fn.name.Len() == 0 || !ShouldInclude(fn.name, cfg) { continue }
+		let linName = RenameFunc(fn.name, cfg)
+		if emittedNames.Has(linName) { continue }
+		emittedNames.Set(linName, true)
+
+		body.Append("@Extern(\"")
+		body.Append(EscapeLinString(fn.name))
+		body.Append("\"")
+		if cfg.libName.Len() > 0 {
+			body.Append(", lib: \"")
+			body.Append(EscapeLinString(cfg.libName))
+			body.Append("\"")
+		}
+		body.Append(")\n")
+
+		body.Append("pub fun ")
+		body.Append(linName)
+		body.Append("(")
+		let params = BuildFuncParams(fn, knownTypes, cfg)
+		var i: I64 = 0
+		for pair in params {
+			if i > 0 {
+				body.Append(", ")
+			}
+			body.Append(pair.name)
+			body.Append(": ")
+			body.Append(pair.ty)
+			i += 1
+		}
+		if fn.isVariadic && params.Len() > 0 {
+			body.Append(", ...")
+		}
+		body.Append(")")
+		let retStr = MapCType(*fn.ret, true, knownTypes)
+		if retStr != "Unit" {
+			body.Append(" -> ")
+			body.Append(retStr)
+		}
+		body.Append("\n\n")
+	}
+
+	let bodyStr = body.Build().TrimRight()
+	let out = StringBuilder.New()
+	out.Append("//! Generated by bindgen (static mode).\n\n")
+	if bodyStr.Contains("ffi.") {
+		out.Append("import std.ffi\n\n")
+	}
+	if bodyStr.Len() > 0 {
+		out.Append(bodyStr)
+		out.Append("\n")
+	}
+	out.Build()
+}

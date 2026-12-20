@@ -1,0 +1,11 @@
+//! CLI binary entrypoint for `bindgen`.
+
+import bindgen
+import std.os
+
+pub fun Main() {
+	let code = bindgen.RunCli(os.Args())
+	if code != 0 {
+		os.Exit(code)
+	}
+}

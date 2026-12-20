@@ -1,0 +1,242 @@
+//! Public library API and CLI argument parser/runner for `bindgen`.
+
+import std.fs
+import std.os
+import std.strings
+
+/// Generates Lin FFI bindings from a parsed `HeaderIr` according to `cfg`.
+pub fun GenerateFromIr(ir: HeaderIr, cfg: BindgenConfig) -> String {
+	match cfg.mode {
+		.Static => GenerateStatic(ir, cfg)
+		.Dynamic => GenerateDynamic(ir, cfg)
+	}
+}
+
+/// Parses C header text with the built-in parser and generates Lin FFI bindings.
+pub fun GenerateFromHeader(headerSrc: String, cfg: BindgenConfig) -> String ! BindgenError {
+	let ir = try ParseCHeader(headerSrc)
+	.Ok(GenerateFromIr(ir, cfg))
+}
+
+/// Parses Clang AST JSON text (`clang -Xclang -ast-dump=json`) and generates Lin FFI bindings.
+pub fun GenerateFromClangJson(jsonSrc: String, cfg: BindgenConfig) -> String ! BindgenError {
+	let ir = try ParseClangAstJson(jsonSrc)
+	.Ok(GenerateFromIr(ir, cfg))
+}
+
+/// Reads an input `.h` or `.json` file (or invokes `clang` if `cfg.useClang` is true) and generates Lin FFI bindings.
+pub fun GenerateFromFile(inputPath: String, cfg: BindgenConfig) -> String ! BindgenError {
+	if inputPath.EndsWith(".json") {
+		let jsonText = match fs.ReadText(inputPath) {
+			.Ok(s) => s
+			.Err(e) => {
+				return .Err(BindgenError.New("io", "failed to read input JSON: " + e.message))
+			}
+		}
+		return GenerateFromClangJson(jsonText, cfg)
+	}
+	if cfg.useClang {
+		let ir = try RunClangAstDump(inputPath, cfg.clangArgs)
+		return .Ok(GenerateFromIr(ir, cfg))
+	}
+	let headerText = match fs.ReadText(inputPath) {
+		.Ok(s) => s
+		.Err(e) => {
+			return .Err(BindgenError.New("io", "failed to read input header: " + e.message))
+		}
+	}
+	GenerateFromHeader(headerText, cfg)
+}
+
+/// Parsed CLI invocation options.
+pub struct CliOptions {
+	pub inputPath: String
+	pub outputPath: String
+	pub showHelp: Bool
+	pub showVersion: Bool
+	pub config: BindgenConfig
+}
+
+/// Returns the formatted CLI help text for `bindgen`.
+pub fun CliHelpText() -> String {
+	"bindgen 0.1.0 - Pure-Lin C header to std.ffi binding generator\n\n" + "Usage:\n" + "  bindgen --input <header.h|ast.json> [options]\n\n" + "Options:\n" + "  -i, --input <path>          Input C header (.h) or Clang AST JSON (.json) file\n" + "  -o, --output <path>         Output .lin file path (defaults to stdout)\n" + "      --mode <static|dynamic> Output mode: static (@Extern) or dynamic (dlopen/LoadLibraryA) [default: static]\n" + "      --lib <name>            Library name for @Extern(..., lib:) or dynamic candidates\n" + "      --libs <c1,c2,...>      Extra comma-separated dynamic library candidate names\n" + "      --env <VAR>             Environment variable override name in dynamic mode (default: LIN_<LIB>_LIB)\n" + "      --allow-prefix <pfx>    Include only symbols starting with prefix (repeatable or comma-separated)\n" + "      --block-prefix <pfx>    Exclude symbols starting with prefix (repeatable or comma-separated)\n" + "      --strip-prefix <pfx>    Strip prefix from generated Lin names (repeatable or comma-separated)\n" + "      --rename <pascal|keep>  Symbol renaming style [default: pascal]\n" + "      --clang                 Invoke `clang -Xclang -ast-dump=json` on C header input\n" + "      --clang-arg <arg>       Extra argument passed to clang (repeatable, e.g. -I/path)\n" + "  -h, --help                  Show this help message\n" + "  -V, --version               Show version\n"
+}
+
+fun PushSplitComma(list: List[String], raw: String) {
+	let parts = raw.Split(",")
+	for p in parts {
+		let trimmed = p.Trim()
+		if trimmed.Len() > 0 {
+			list.Push(trimmed)
+		}
+	}
+}
+
+/// Parses CLI arguments (excluding `argv[0]`) into `CliOptions`.
+pub fun ParseCliArgs(args: List[String]) -> CliOptions ! BindgenError {
+	var opts = CliOptions{
+		inputPath: ""
+		outputPath: ""
+		showHelp: false
+		showVersion: false
+		config: BindgenConfig.Default()
+	}
+
+	var i: I64 = 0
+	for i < args.Len() {
+		let arg = args[i]
+		if arg == "-h" || arg == "--help" {
+			opts.showHelp = true
+			i += 1
+		} else if arg == "-V" || arg == "--version" {
+			opts.showVersion = true
+			i += 1
+		} else if arg == "--clang" {
+			opts.config.useClang = true
+			i += 1
+		} else if arg == "-i" || arg == "--input" {
+			if i + 1 >= args.Len() {
+				return .Err(BindgenError.New("cli", "missing value for " + arg))
+			}
+			opts.inputPath = args[i + 1]
+			i += 2
+		} else if arg == "-o" || arg == "--output" {
+			if i + 1 >= args.Len() {
+				return .Err(BindgenError.New("cli", "missing value for " + arg))
+			}
+			opts.outputPath = args[i + 1]
+			i += 2
+		} else if arg == "--mode" {
+			if i + 1 >= args.Len() {
+				return .Err(BindgenError.New("cli", "missing value for --mode"))
+			}
+			let m = args[i + 1]
+			if m == "static" {
+				opts.config.mode = .Static
+			} else if m == "dynamic" {
+				opts.config.mode = .Dynamic
+			} else {
+				return .Err(BindgenError.New("cli", "invalid --mode value: " + m + " (expected static or dynamic)"))
+			}
+			i += 2
+		} else if arg == "--lib" {
+			if i + 1 >= args.Len() {
+				return .Err(BindgenError.New("cli", "missing value for --lib"))
+			}
+			opts.config.libName = args[i + 1]
+			i += 2
+		} else if arg == "--libs" {
+			if i + 1 >= args.Len() {
+				return .Err(BindgenError.New("cli", "missing value for --libs"))
+			}
+			PushSplitComma(opts.config.extraLibs, args[i + 1])
+			i += 2
+		} else if arg == "--env" {
+			if i + 1 >= args.Len() {
+				return .Err(BindgenError.New("cli", "missing value for --env"))
+			}
+			opts.config.envVar = args[i + 1]
+			i += 2
+		} else if arg == "--allow-prefix" {
+			if i + 1 >= args.Len() {
+				return .Err(BindgenError.New("cli", "missing value for --allow-prefix"))
+			}
+			PushSplitComma(opts.config.allowPrefixes, args[i + 1])
+			i += 2
+		} else if arg == "--block-prefix" {
+			if i + 1 >= args.Len() {
+				return .Err(BindgenError.New("cli", "missing value for --block-prefix"))
+			}
+			PushSplitComma(opts.config.blockPrefixes, args[i + 1])
+			i += 2
+		} else if arg == "--strip-prefix" {
+			if i + 1 >= args.Len() {
+				return .Err(BindgenError.New("cli", "missing value for --strip-prefix"))
+			}
+			PushSplitComma(opts.config.stripPrefixes, args[i + 1])
+			i += 2
+		} else if arg == "--rename" {
+			if i + 1 >= args.Len() {
+				return .Err(BindgenError.New("cli", "missing value for --rename"))
+			}
+			let r = args[i + 1]
+			if r == "pascal" {
+				opts.config.rename = .Pascal
+			} else if r == "keep" {
+				opts.config.rename = .Keep
+			} else {
+				return .Err(BindgenError.New("cli", "invalid --rename value: " + r + " (expected pascal or keep)"))
+			}
+			i += 2
+		} else if arg == "--clang-arg" {
+			if i + 1 >= args.Len() {
+				return .Err(BindgenError.New("cli", "missing value for --clang-arg"))
+			}
+			opts.config.clangArgs.Push(args[i + 1])
+			i += 2
+		} else if arg.StartsWith("--") {
+			return .Err(BindgenError.New("cli", "unknown option: " + arg))
+		} else if opts.inputPath == "" {
+			opts.inputPath = arg
+			i += 1
+		} else {
+			return .Err(BindgenError.New("cli", "unexpected positional argument: " + arg))
+		}
+	}
+
+	.Ok(opts)
+}
+
+/// Runs the `bindgen` CLI using full process `argv` (including `argv[0]`), returning an exit code.
+pub fun RunCli(argv: List[String]) -> I64 {
+	let args: List[String] = []
+	var i: I64 = 1
+	for i < argv.Len() {
+		args.Push(argv[i])
+		i += 1
+	}
+
+	let opts = match ParseCliArgs(args) {
+
+		.Ok(o) => o
+		.Err(e) => {
+			os.WriteStderr(e.ToString() + "\n")
+			return 2
+		}
+	}
+
+	if opts.showHelp {
+		os.WriteStdout(CliHelpText())
+		return 0
+	}
+	if opts.showVersion {
+		os.WriteStdout("bindgen 0.1.0\n")
+		return 0
+	}
+	if opts.inputPath == "" {
+		os.WriteStderr("bindgen[cli]: missing required --input <header.h|ast.json>\n\n" + CliHelpText())
+		return 2
+	}
+
+	let generated = match GenerateFromFile(opts.inputPath, opts.config) {
+
+		.Ok(code) => code
+		.Err(e) => {
+			os.WriteStderr(e.ToString() + "\n")
+			return 1
+		}
+	}
+
+	if opts.outputPath == "" {
+		os.WriteStdout(generated)
+		return 0
+	}
+
+	match fs.WriteText(opts.outputPath, generated) {
+		.Ok(_) => 0
+		.Err(e) => {
+			os.WriteStderr("bindgen[io]: failed to write output file: " + e.message + "\n")
+			1
+		}
+	}
+}

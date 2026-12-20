@@ -1,0 +1,180 @@
+//! Intermediate representation (IR) and configuration types for `bindgen`.
+
+/// Output binding mode for generated Lin code.
+pub enum OutputMode {
+	Static
+	Dynamic
+}
+
+/// Identifier renaming strategy for generated Lin symbols.
+pub enum RenameMode {
+	Pascal
+	Keep
+}
+
+/// Structured error returned by `bindgen` parsing, Clang invocation, or code generation.
+pub struct BindgenError {
+	pub kind: String
+	pub message: String
+}
+
+def BindgenError {
+	/// Constructs a new `BindgenError` with `kind` and `message`.
+	pub fun New(kind: String, message: String) -> BindgenError {
+		BindgenError{ kind: kind; message: message }
+	}
+
+	/// Formats this error as a human-readable diagnostic string.
+
+	pub fun ToString(self) -> String {
+		"bindgen[" + self.kind + "]: " + self.message
+	}
+}
+
+/// Configuration controlling filtering, renaming, and output generation.
+pub struct BindgenConfig {
+	pub mode: OutputMode
+	pub libName: String
+	pub envVar: String
+	pub extraLibs: List[String]
+	pub allowPrefixes: List[String]
+	pub blockPrefixes: List[String]
+	pub stripPrefixes: List[String]
+	pub rename: RenameMode
+	pub useClang: Bool
+	pub clangArgs: List[String]
+}
+
+def BindgenConfig {
+	/// Returns a default configuration (static mode, PascalCase renaming, no filters).
+	pub fun Default() -> BindgenConfig {
+		BindgenConfig{
+			mode: .Static
+			libName: ""
+			envVar: ""
+			extraLibs: []
+			allowPrefixes: []
+			blockPrefixes: []
+			stripPrefixes: []
+			rename: .Pascal
+			useClang: false
+			clangArgs: []
+		}
+	}
+}
+
+/// A C type representation normalized across both the built-in C parser and Clang AST JSON frontends.
+pub enum CType {
+	Void
+	Bool
+	Char
+	SChar
+	UChar
+	Short
+	UShort
+	Int
+	UInt
+	Long
+	ULong
+	LongLong
+	ULongLong
+	I8
+	U8
+	I16
+	U16
+	I32
+	U32
+	I64
+	U64
+	Size
+	SSize
+	IntPtr
+	UIntPtr
+	Float
+	Double
+	Pointer(^CType)
+	Array(^CType, I64)
+	Named(String)
+	FuncPtr(^CType, List[^CType])
+}
+
+/// A C `#define` or integer/string constant.
+pub enum ConstValue {
+	Int(I64)
+	Str(String)
+}
+
+/// A C preprocessor `#define` constant.
+pub struct CConst {
+	pub name: String
+	pub value: ConstValue
+	pub isUnsigned: Bool
+}
+
+/// A single enumerator inside a C `enum`.
+pub struct CEnumItem {
+	pub name: String
+	pub value: I64
+}
+
+/// A C `enum` declaration (named or anonymous).
+pub struct CEnum {
+	pub name: String
+	pub items: List[CEnumItem]
+}
+
+/// A field inside a C `struct` or `union`.
+pub struct CField {
+	pub name: String
+	pub ty: ^CType
+}
+
+/// A C `struct` or `union` declaration (body may be empty for forward/opaque declarations).
+pub struct CRecord {
+	pub name: String
+	pub isUnion: Bool
+	pub isOpaque: Bool
+	pub fields: List[CField]
+}
+
+/// A C `typedef` declaration.
+pub struct CTypedef {
+	pub name: String
+	pub target: ^CType
+}
+
+/// A C function parameter.
+pub struct CParam {
+	pub name: String
+	pub ty: ^CType
+}
+
+/// A C function prototype declaration.
+pub struct CFuncDecl {
+	pub name: String
+	pub ret: ^CType
+	pub params: List[CParam]
+	pub isVariadic: Bool
+}
+
+/// Complete parsed header IR produced by either the built-in C parser or the Clang AST JSON frontend.
+pub struct HeaderIr {
+	pub consts: List[CConst]
+	pub enums: List[CEnum]
+	pub records: List[CRecord]
+	pub typedefs: List[CTypedef]
+	pub funcs: List[CFuncDecl]
+}
+
+def HeaderIr {
+	/// Creates an empty `HeaderIr`.
+	pub fun New() -> HeaderIr {
+		HeaderIr{
+			consts: []
+			enums: []
+			records: []
+			typedefs: []
+			funcs: []
+		}
+	}
+}

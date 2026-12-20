@@ -1,0 +1,322 @@
+//! C-to-Lin type mapping, prefix filtering, and identifier renaming utilities.
+
+import std.strings
+
+/// Returns `true` if `s` is a Lin reserved keyword that cannot be used directly as an identifier.
+pub fun IsLinKeyword(s: String) -> Bool {
+	match s {
+		"as" | "asm" | "box" | "break" | "const" | "continue" | "def" | "defer" | "dyn" | "else" | "enum" | "false" | "fixed" | "for" | "fun" | "if" | "import" | "in" | "is" | "let" | "match" | "pub" | "recover" | "return" | "select" | "self" | "Self" | "spawn" | "struct" | "trait" | "true" | "try" | "type" | "unsafe" | "var" | "while" => true
+		_ => false
+	}
+}
+
+/// Sanitizes an identifier so it is a valid Lin identifier (never empty, never starts with a digit, never a keyword).
+pub fun SanitizeIdent(name: String, fallback: String) -> String {
+	if name.Len() == 0 { return fallback }
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < name.Len() {
+		let b = name.ByteAt(i)
+		let ok = b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' || b == b'_'
+		if ok {
+			sb.AppendByte(b)
+		} else {
+			sb.AppendByte(b'_')
+		}
+		i += 1
+	}
+	var out = sb.Build()
+	if out.Len() == 0 { return fallback }
+	let first = out.ByteAt(0)
+	if first >= b'0' && first <= b'9' {
+		out = "n_" + out
+	}
+	if IsLinKeyword(out) {
+		out = out + "_"
+	}
+	out
+}
+
+/// Returns `true` if `name` passes `allowPrefixes` and `blockPrefixes` in `cfg`.
+pub fun ShouldInclude(name: String, cfg: BindgenConfig) -> Bool {
+	if cfg.allowPrefixes.Len() > 0 {
+		var matched = false
+		for p in cfg.allowPrefixes {
+			if p.Len() > 0 && name.StartsWith(p) {
+				matched = true
+				break
+			}
+		}
+		if !matched { return false }
+	}
+	for p in cfg.blockPrefixes {
+		if p.Len() > 0 && name.StartsWith(p) { return false }
+	}
+	true
+}
+
+/// Strips the first matching prefix from `cfg.stripPrefixes` if the remainder is non-empty.
+pub fun StripPrefix(name: String, cfg: BindgenConfig) -> String {
+	for p in cfg.stripPrefixes {
+		if p.Len() > 0 && name.StartsWith(p) && name.Len() > p.Len() {
+			return name.Slice(p.Len(), name.Len())
+		}
+	}
+	name
+}
+
+fun IsAllUpperAscii(s: String) -> Bool {
+	var hasAlpha = false
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b >= b'a' && b <= b'z' { return false }
+		if b >= b'A' && b <= b'Z' {
+			hasAlpha = true
+		}
+		i += 1
+	}
+	hasAlpha
+}
+
+fun ToUpperAsciiByte(b: U8) -> U8 {
+	if b >= b'a' && b <= b'z' { return b - 32 }
+	b
+}
+
+fun ToLowerAsciiByte(b: U8) -> U8 {
+	if b >= b'A' && b <= b'Z' { return b + 32 }
+	b
+}
+
+/// Converts a C identifier (snake_case, SCREAMING_SNAKE, camelCase, or PascalCase) to `PascalCase`.
+pub fun ToPascalCase(raw: String) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	let n = raw.Len()
+	for i < n {
+		for i < n && raw.ByteAt(i) == b'_' {
+			i += 1
+		}
+		if i >= n { break }
+		let start = i
+		for i < n && raw.ByteAt(i) != b'_' {
+			i += 1
+		}
+		let seg = raw.Slice(start, i)
+		let allUpper = IsAllUpperAscii(seg)
+		var j: I64 = 0
+		for j < seg.Len() {
+			let b = seg.ByteAt(j)
+			if j == 0 {
+				sb.AppendByte(ToUpperAsciiByte(b))
+			} else if allUpper {
+				sb.AppendByte(ToLowerAsciiByte(b))
+			} else {
+				sb.AppendByte(b)
+			}
+			j += 1
+		}
+	}
+	let res = sb.Build()
+	if res.Len() == 0 { return SanitizeIdent(raw, "Item") }
+	SanitizeIdent(res, "Item")
+}
+
+/// Converts a C identifier to `camelCase`.
+pub fun ToCamelCase(raw: String) -> String {
+	let pascal = ToPascalCase(raw)
+	if pascal.Len() == 0 { return "item" }
+	let sb = StringBuilder.New()
+	sb.AppendByte(ToLowerAsciiByte(pascal.ByteAt(0)))
+	if pascal.Len() > 1 {
+		sb.Append(pascal.Slice(1, pascal.Len()))
+	}
+	SanitizeIdent(sb.Build(), "item")
+}
+
+/// Converts a library name (e.g. `"zstd"` or `"SDL3"`) to `SCREAMING_SNAKE_CASE` for env vars.
+pub fun ToUpperSnake(raw: String) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < raw.Len() {
+		let b = raw.ByteAt(i)
+		if b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' {
+			sb.AppendByte(ToUpperAsciiByte(b))
+		} else {
+			sb.AppendByte(b'_')
+		}
+		i += 1
+	}
+	let out = sb.Build()
+	if out.Len() == 0 { return "LIB" }
+	out
+}
+
+/// Renames a C type name according to `cfg.stripPrefixes` and `cfg.rename`.
+pub fun RenameType(cName: String, cfg: BindgenConfig) -> String {
+	let stripped = StripPrefix(cName, cfg)
+	match cfg.rename {
+		.Pascal => ToPascalCase(stripped)
+		.Keep => SanitizeIdent(stripped, "CType")
+	}
+}
+
+/// Renames a C function name according to `cfg.stripPrefixes` and `cfg.rename`.
+pub fun RenameFunc(cName: String, cfg: BindgenConfig) -> String {
+	let stripped = StripPrefix(cName, cfg)
+	match cfg.rename {
+		.Pascal => ToPascalCase(stripped)
+		.Keep => SanitizeIdent(stripped, "c_func")
+	}
+}
+
+/// Renames a C constant / enum item name according to `cfg.stripPrefixes`.
+pub fun RenameConst(cName: String, cfg: BindgenConfig) -> String {
+	let stripped = StripPrefix(cName, cfg)
+	SanitizeIdent(stripped, "CONST_VAL")
+}
+
+/// Renames a C struct/union field name to a valid Lin field identifier.
+pub fun RenameField(cName: String, cfg: BindgenConfig) -> String {
+	match cfg.rename {
+		.Pascal => ToCamelCase(cName)
+		.Keep => SanitizeIdent(cName, "field")
+	}
+}
+
+/// Renames a C function parameter name to a valid Lin parameter identifier.
+pub fun RenameParam(cName: String, index: I64, cfg: BindgenConfig) -> String {
+	let fallback = "arg" + I64ToString(index)
+	if cName.Len() == 0 { return fallback }
+	match cfg.rename {
+		.Pascal => ToCamelCase(cName)
+		.Keep => SanitizeIdent(cName, fallback)
+	}
+}
+
+/// Maps well-known standard C / SDL / POSIX scalar typedef names directly to Lin FFI-safe types.
+pub fun MapBuiltinCTypeName(name: String) -> ?String {
+	match name {
+		"void" => .Some("ffi.CVoid")
+		"bool" | "_Bool" => .Some("Bool")
+		"char" => .Some("U8")
+		"int8_t" | "Sint8" | "__int8" => .Some("I8")
+		"uint8_t" | "Uint8" | "BYTE" | "unsigned char" => .Some("U8")
+		"int16_t" | "Sint16" | "__int16" => .Some("I16")
+		"uint16_t" | "Uint16" | "WORD" => .Some("U16")
+		"int32_t" | "Sint32" | "__int32" | "wchar_t" => .Some("I32")
+		"uint32_t" | "Uint32" | "DWORD" => .Some("U32")
+		"int64_t" | "Sint64" | "__int64" | "time_t" | "off_t" => .Some("I64")
+		"uint64_t" | "Uint64" => .Some("U64")
+		"size_t" | "rsize_t" => .Some("USize")
+		"ssize_t" | "ptrdiff_t" | "intptr_t" => .Some("ISize")
+		"uintptr_t" => .Some("USize")
+		"float" => .Some("F32")
+		"double" => .Some("F64")
+		"FILE" | "va_list" | "__va_list_tag" => .Some("ffi.CVoid")
+		_ => .None
+	}
+}
+
+/// Converts a `CType` into its Lin `std.ffi`-compatible type spelling.
+///
+/// `knownTypes` maps raw C type names (structs, unions, enums, typedefs) to their emitted Lin type names.
+pub fun MapCType(ty: CType, isReturn: Bool, knownTypes: Map[String, String]) -> String {
+	match ty {
+		.Void => if isReturn { "Unit" } else { "ffi.CVoid" }
+		.Bool => "Bool"
+		.Char => "U8"
+		.SChar => "I8"
+		.UChar => "U8"
+		.Short => "I16"
+		.UShort => "U16"
+		.Int => "I32"
+		.UInt => "U32"
+		.Long => "ffi.CLong"
+		.ULong => "ffi.CULong"
+		.LongLong => "I64"
+		.ULongLong => "U64"
+		.I8 => "I8"
+		.U8 => "U8"
+		.I16 => "I16"
+		.U16 => "U16"
+		.I32 => "I32"
+		.U32 => "U32"
+		.I64 => "I64"
+		.U64 => "U64"
+		.Size => "USize"
+		.SSize => "ISize"
+		.IntPtr => "ISize"
+		.UIntPtr => "USize"
+		.Float => "F32"
+		.Double => "F64"
+		.Pointer(inner) => {
+			let innerTy = *inner
+			match innerTy {
+				.Void => "?*ffi.CVoid"
+				.FuncPtr(ret, params) => MapFuncPtrType(*ret, params, knownTypes)
+				_ => "?*" + MapCType(innerTy, false, knownTypes)
+			}
+		}
+		.Array(elem, len) => {
+			let mappedElem = MapCType(*elem, false, knownTypes)
+			if len <= 0 {
+				"?*" + mappedElem
+			} else {
+				"Array[" + mappedElem + ", " + I64ToString(len) + "]"
+			}
+		}
+		.Named(rawName) => {
+			if let .Some(linName) = knownTypes.Get(rawName) {
+				return linName
+			}
+			if let .Some(builtin) = MapBuiltinCTypeName(rawName) {
+				return builtin
+			}
+			// Unknown/external C type: treat as opaque `ffi.CVoid` so pointers remain FFI-safe.
+			"ffi.CVoid"
+		}
+		.FuncPtr(ret, params) => MapFuncPtrType(*ret, params, knownTypes)
+	}
+}
+
+/// Formats a nullable C function pointer type `?ffi.CFunc[(P1, P2) -> Ret]`.
+pub fun MapFuncPtrType(ret: CType, params: List[^CType], knownTypes: Map[String, String]) -> String {
+	let sb = StringBuilder.New()
+	sb.Append("?ffi.CFunc[(")
+	var i: I64 = 0
+	for i < params.Len() {
+		if i > 0 {
+			sb.Append(", ")
+		}
+		sb.Append(MapCType(*params[i], false, knownTypes))
+		i += 1
+	}
+	sb.Append(") -> ")
+	sb.Append(MapCType(ret, true, knownTypes))
+	sb.Append("]")
+	sb.Build()
+}
+
+/// Returns `true` if `ty` resolves to bare `ffi.CVoid` (not behind a pointer), which cannot be passed by value.
+pub fun IsBareVoid(ty: CType, knownTypes: Map[String, String]) -> Bool {
+	match ty {
+		.Void => true
+		.Named(rawName) => {
+			if knownTypes.Has(rawName) { return false }
+			if let .Some(b) = MapBuiltinCTypeName(rawName) {
+				return b == "ffi.CVoid"
+			}
+			true
+		}
+		_ => false
+	}
+}
+
+/// Ensures a type used in a struct field or function parameter is not bare `ffi.CVoid` (falls back to `?*ffi.CVoid` if unknown by-value).
+pub fun MapValueCType(ty: CType, knownTypes: Map[String, String]) -> String {
+	let mapped = MapCType(ty, false, knownTypes)
+	if mapped == "ffi.CVoid" { return "?*ffi.CVoid" }
+	mapped
+}

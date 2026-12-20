@@ -1,0 +1,1696 @@
+//! Built-in lightweight C header preprocessor, lexer, and recursive-descent parser.
+
+import std.strings
+
+enum CTokKind {
+	Ident
+	IntLit
+	StrLit
+	Sym
+	Eof
+}
+
+struct CTok {
+	kind: CTokKind
+	text: String
+	intVal: I64
+}
+
+fun IsIdentStart(b: U8) -> Bool {
+	b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b == b'_'
+}
+
+fun IsIdentCont(b: U8) -> Bool {
+	IsIdentStart(b) || b >= b'0' && b <= b'9'
+}
+
+fun IsDigit(b: U8) -> Bool {
+	b >= b'0' && b <= b'9'
+}
+
+fun HexDigitVal(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
+	if b >= b'a' && b <= b'f' { return 10 + (b - b'a') as I64 }
+	if b >= b'A' && b <= b'F' { return 10 + (b - b'A') as I64 }
+	-1
+}
+
+/// Parses a C integer literal (decimal, hex `0x`, binary `0b`, octal `0...`) ignoring U/L suffixes.
+fun ParseCIntLiteral(raw: String) -> ?I64 {
+	let s = raw.Trim()
+	if s.Len() == 0 { return .None }
+	// Strip trailing U/u/L/l suffixes
+	var end = s.Len()
+	for end > 0 {
+		let c = s.ByteAt(end - 1)
+		if c == b'u' || c == b'U' || c == b'l' || c == b'L' {
+			end -= 1
+		} else {
+			break
+		}
+	}
+	if end == 0 { return .None }
+	let core = s.Slice(0, end)
+	if core.Len() >= 2 && core.ByteAt(0) == b'0' && (core.ByteAt(1) == b'x' || core.ByteAt(1) == b'X') {
+		if core.Len() == 2 { return .None }
+		var acc: U64 = 0
+		var i: I64 = 2
+		for i < core.Len() {
+			let b = core.ByteAt(i)
+			if b == b'\'' {
+				i += 1
+				continue
+			}
+			let d = HexDigitVal(b)
+			if d < 0 { return .None }
+			acc = acc << 4 | d as U64
+			i += 1
+		}
+		return .Some(acc as I64)
+	}
+	if core.Len() >= 2 && core.ByteAt(0) == b'0' && (core.ByteAt(1) == b'b' || core.ByteAt(1) == b'B') {
+		if core.Len() == 2 { return .None }
+		var acc: U64 = 0
+		var i: I64 = 2
+		for i < core.Len() {
+			let b = core.ByteAt(i)
+			if b == b'\'' {
+				i += 1
+				continue
+			}
+			if b != b'0' && b != b'1' { return .None }
+			acc = acc << 1 | (b - b'0') as U64
+			i += 1
+		}
+		return .Some(acc as I64)
+	}
+	if core.Len() >= 2 && core.ByteAt(0) == b'0' {
+		var acc: U64 = 0
+		var i: I64 = 1
+		for i < core.Len() {
+			let b = core.ByteAt(i)
+			if b == b'\'' {
+				i += 1
+				continue
+			}
+			if b < b'0' || b > b'7' { return .None }
+			acc = acc << 3 | (b - b'0') as U64
+			i += 1
+		}
+		return .Some(acc as I64)
+	}
+	var acc: U64 = 0
+	var i: I64 = 0
+	for i < core.Len() {
+		let b = core.ByteAt(i)
+		if b == b'\'' {
+			i += 1
+			continue
+		}
+		if !IsDigit(b) { return .None }
+		acc = acc * 10 + (b - b'0') as U64
+		i += 1
+	}
+	.Some(acc as I64)
+}
+
+fun HasUnsignedSuffix(raw: String) -> Bool {
+	var i = raw.Len() - 1
+	for i >= 0 {
+		let c = raw.ByteAt(i)
+		if c == b'u' || c == b'U' { return true }
+		if c == b'l' || c == b'L' {
+			i -= 1
+		} else {
+			break
+		}
+	}
+	false
+}
+
+/// Strips C line (`//`) and block (`/* */`) comments while preserving strings and line structure.
+fun StripComments(src: String) -> String {
+	let sb = StringBuilder.New()
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = src.ByteAt(i)
+		if b == b'\r' {
+			i += 1
+			continue
+		}
+		if b == b'"' || b == b'\'' {
+			let quote = b
+			sb.AppendByte(b)
+			i += 1
+			for i < n {
+				let c = src.ByteAt(i)
+				if c == b'\r' {
+					i += 1
+					continue
+				}
+				sb.AppendByte(c)
+				i += 1
+				if c == b'\\' && i < n {
+					let next = src.ByteAt(i)
+					if next != b'\r' {
+						sb.AppendByte(next)
+					}
+					i += 1
+				} else if c == quote {
+					break
+				}
+			}
+			continue
+		}
+		if b == b'/' && i + 1 < n {
+			let next = src.ByteAt(i + 1)
+			if next == b'/' {
+				i += 2
+				for i < n && src.ByteAt(i) != b'\n' {
+					i += 1
+				}
+				continue
+			}
+			if next == b'*' {
+				i += 2
+				sb.AppendByte(b' ')
+				for i + 1 < n {
+					if src.ByteAt(i) == b'*' && src.ByteAt(i + 1) == b'/' {
+						i += 2
+						break
+					}
+					if src.ByteAt(i) == b'\n' {
+						sb.AppendByte(b'\n')
+					}
+					i += 1
+				}
+				continue
+			}
+		}
+		sb.AppendByte(b)
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Joins backslash-newline line continuations (`\\\n`) into single logical lines.
+fun JoinLineContinuations(src: String) -> String {
+	let sb = StringBuilder.New()
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		if src.ByteAt(i) == b'\\' && i + 1 < n && src.ByteAt(i + 1) == b'\n' {
+			i += 2
+			continue
+		}
+		sb.AppendByte(src.ByteAt(i))
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Unescapes a C string literal body (without surrounding quotes).
+fun UnescapeCString(raw: String) -> String {
+	let sb = StringBuilder.New()
+	let n = raw.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = raw.ByteAt(i)
+		if b == b'\\' && i + 1 < n {
+			i += 1
+			let e = raw.ByteAt(i)
+			if e == b'n' {
+				sb.AppendByte(b'\n')
+			} else if e == b'r' {
+				sb.AppendByte(b'\r')
+			} else if e == b't' {
+				sb.AppendByte(b'\t')
+			} else if e == b'"' {
+				sb.AppendByte(b'"')
+			} else if e == b'\\' {
+				sb.AppendByte(b'\\')
+			} else if e == b'0' {
+				sb.AppendByte(0)
+			} else {
+				sb.AppendByte(e)
+			}
+			i += 1
+		} else {
+			sb.AppendByte(b)
+			i += 1
+		}
+	}
+	sb.Build()
+}
+
+// --- Constant Expression Evaluator ---
+
+struct ConstExprParser {
+	src: String
+	pos: I64
+	consts: Map[String, I64]
+	ok: Bool
+}
+
+def ConstExprParser {
+	fun SkipWS(var self) {
+		for self.pos < self.src.Len() {
+			let b = self.src.ByteAt(self.pos)
+			if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+				self.pos += 1
+			} else {
+				break
+			}
+		}
+	}
+
+	fun Peek(self) -> ?U8 {
+		self.src.GetByte(self.pos)
+	}
+
+	fun Match2(var self, a: U8, b: U8) -> Bool {
+		self.SkipWS()
+		if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos) == a && self.src.ByteAt(self.pos + 1) == b {
+			self.pos += 2
+			return true
+		}
+		false
+	}
+
+	fun Match1(var self, a: U8) -> Bool {
+		self.SkipWS()
+		if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == a {
+			self.pos += 1
+			return true
+		}
+		false
+	}
+
+	fun ParseBitOr(var self) -> I64 {
+		var lhs = self.ParseBitXor()
+		for self.ok {
+			self.SkipWS()
+			if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'|' {
+				if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'|' {
+					break
+				}
+				self.pos += 1
+				let rhs = self.ParseBitXor()
+				lhs = lhs | rhs
+			} else {
+				break
+			}
+		}
+		lhs
+	}
+
+	fun ParseBitXor(var self) -> I64 {
+		var lhs = self.ParseBitAnd()
+		for self.ok && self.Match1(b'^') {
+			let rhs = self.ParseBitAnd()
+			lhs = lhs ^ rhs
+		}
+		lhs
+	}
+
+	fun ParseBitAnd(var self) -> I64 {
+		var lhs = self.ParseShift()
+		for self.ok {
+			self.SkipWS()
+			if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'&' {
+				if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'&' {
+					break
+				}
+				self.pos += 1
+				let rhs = self.ParseShift()
+				lhs = lhs & rhs
+			} else {
+				break
+			}
+		}
+		lhs
+	}
+
+	fun ParseShift(var self) -> I64 {
+		var lhs = self.ParseAdd()
+		for self.ok {
+			if self.Match2(b'<', b'<') {
+				let rhs = self.ParseAdd()
+				lhs = (lhs as U64 << (rhs & 63) as U64) as I64
+			} else if self.Match2(b'>', b'>') {
+				let rhs = self.ParseAdd()
+				lhs = lhs >> (rhs & 63)
+			} else {
+				break
+			}
+		}
+		lhs
+	}
+
+	fun ParseAdd(var self) -> I64 {
+		var lhs = self.ParseMul()
+		for self.ok {
+			if self.Match1(b'+') {
+				lhs = lhs + self.ParseMul()
+			} else if self.Match1(b'-') {
+				lhs = lhs - self.ParseMul()
+			} else {
+				break
+			}
+		}
+		lhs
+	}
+
+	fun ParseMul(var self) -> I64 {
+		var lhs = self.ParseUnary()
+		for self.ok {
+			if self.Match1(b'*') {
+				lhs = lhs * self.ParseUnary()
+			} else if self.Match1(b'/') {
+				let rhs = self.ParseUnary()
+				if rhs == 0 {
+					self.ok = false
+					return 0
+				}
+				lhs = lhs / rhs
+			} else if self.Match1(b'%') {
+				let rhs = self.ParseUnary()
+				if rhs == 0 {
+					self.ok = false
+					return 0
+				}
+				lhs = lhs % rhs
+			} else {
+				break
+			}
+		}
+		lhs
+	}
+
+	fun IsCastLookahead(self) -> Bool {
+		// Checks whether `(ident ...)` at self.pos is a C scalar cast like `(int)x` or `(Uint32)0x20u`.
+		if self.pos >= self.src.Len() || self.src.ByteAt(self.pos) != b'(' {
+			return false
+		}
+		var i = self.pos + 1
+		let n = self.src.Len()
+		for i < n && (self.src.ByteAt(i) == b' ' || self.src.ByteAt(i) == b'\t') {
+			i += 1
+		}
+		if i >= n || !IsIdentStart(self.src.ByteAt(i)) { return false }
+		var wordCount: I64 = 0
+		var firstWord = ""
+		for i < n {
+			for i < n && (self.src.ByteAt(i) == b' ' || self.src.ByteAt(i) == b'\t') {
+				i += 1
+			}
+			if i < n && self.src.ByteAt(i) == b')' {
+				i += 1
+				break
+			}
+			if i < n && IsIdentStart(self.src.ByteAt(i)) {
+				let s = i
+				for i < n && IsIdentCont(self.src.ByteAt(i)) {
+					i += 1
+				}
+				if wordCount == 0 {
+					firstWord = self.src.Slice(s, i)
+				}
+				wordCount += 1
+			} else {
+				return false
+			}
+		}
+		if wordCount == 0 { return false }
+		// After ')', a cast must be followed by an operand start (digit, ident, '(', '-', '~', '+', '\'')
+		for i < n && (self.src.ByteAt(i) == b' ' || self.src.ByteAt(i) == b'\t') {
+			i += 1
+		}
+		if i >= n { return false }
+		let next = self.src.ByteAt(i)
+		let isOperand = IsDigit(next) || IsIdentStart(next) || next == b'(' || next == b'-' || next == b'~' || next == b'+' || next == b'\''
+		if !isOperand { return false }
+		// Avoid misclassifying `(KNOWN_CONST)` as a cast
+		if wordCount == 1 && self.consts.Has(firstWord) { return false }
+		true
+	}
+
+	fun ParseUnary(var self) -> I64 {
+		self.SkipWS()
+		if self.IsCastLookahead() {
+			// Skip `(type)`
+			self.pos += 1
+			for self.pos < self.src.Len() && self.src.ByteAt(self.pos) != b')' {
+				self.pos += 1
+			}
+			if self.pos < self.src.Len() {
+				self.pos += 1
+			}
+			return self.ParseUnary()
+		}
+		if self.Match1(b'+') { return self.ParseUnary() }
+		if self.Match1(b'-') { return 0 - self.ParseUnary() }
+		if self.Match1(b'~') { return ~self.ParseUnary() }
+		if self.Match1(b'!') {
+			let v = self.ParseUnary()
+			return if v == 0 { 1 } else { 0 }
+		}
+		self.ParsePrimary()
+	}
+
+	fun ParsePrimary(var self) -> I64 {
+		self.SkipWS()
+		if self.Match1(b'(') {
+			let v = self.ParseBitOr()
+			if !self.Match1(b')') {
+				self.ok = false
+			}
+			return v
+		}
+		match self.Peek() {
+			.None => {
+				self.ok = false
+				0
+			}
+			.Some(b) => {
+				if b == b'\'' {
+					self.pos += 1
+					if self.pos >= self.src.Len() {
+						self.ok = false
+						return 0
+					}
+					var ch: I64 = 0
+					if self.src.ByteAt(self.pos) == b'\\' && self.pos + 1 < self.src.Len() {
+						self.pos += 1
+						let e = self.src.ByteAt(self.pos)
+						ch = if e == b'n' {
+							10
+						} else if e == b'r' {
+							13
+						} else if e == b't' {
+							9
+						} else if e == b'0' {
+							0
+						} else {
+							e as I64
+						}
+						self.pos += 1
+					} else {
+						ch = self.src.ByteAt(self.pos) as I64
+						self.pos += 1
+					}
+					if !self.Match1(b'\'') {
+						self.ok = false
+					}
+					return ch
+				}
+				if IsDigit(b) {
+					let start = self.pos
+					for self.pos < self.src.Len() {
+						let c = self.src.ByteAt(self.pos)
+						if IsIdentCont(c) || c == b'\'' {
+							self.pos += 1
+						} else {
+							break
+						}
+					}
+					let lit = self.src.Slice(start, self.pos)
+					match ParseCIntLiteral(lit) {
+						.Some(v) => v
+						.None => {
+							self.ok = false
+							0
+						}
+					}
+				} else if IsIdentStart(b) {
+					let start = self.pos
+					for self.pos < self.src.Len() && IsIdentCont(self.src.ByteAt(self.pos)) {
+						self.pos += 1
+					}
+					let name = self.src.Slice(start, self.pos)
+					if let .Some(v) = self.consts.Get(name) {
+						return v
+					}
+					self.ok = false
+					0
+				} else {
+					self.ok = false
+					0
+				}
+			}
+		}
+	}
+}
+
+/// Evaluates a C integer constant expression using `consts` for identifier lookup.
+pub fun EvalCConstExpr(expr: String, consts: Map[String, I64]) -> ?I64 {
+	var p = ConstExprParser{
+		src: expr
+		pos: 0
+		consts: consts
+		ok: true
+	}
+	let v = p.ParseBitOr()
+	p.SkipWS()
+	if !p.ok || p.pos != expr.Len() { return .None }
+	.Some(v)
+}
+
+// --- Preprocessor ---
+
+struct PreprocResult {
+	cleanCode: String
+	consts: List[CConst]
+	constMap: Map[String, I64]
+}
+
+fun PreprocessHeader(rawSrc: String) -> PreprocResult {
+	let noComments = StripComments(rawSrc)
+	let joined = JoinLineContinuations(noComments)
+	let lines = joined.Split("\n")
+
+	let sb = StringBuilder.New()
+	let consts: List[CConst] = []
+	let constMap: Map[String, I64] = [:]
+	// Stack of booleans: true = currently skipping this conditional branch.
+	let skipStack: List[Bool] = []
+
+	for line in lines {
+		let trimmed = line.Trim()
+		if trimmed.StartsWith("#") {
+			let rest = trimmed.Slice(1, trimmed.Len()).TrimLeft()
+			if rest.StartsWith("ifdef ") || rest.StartsWith("ifdef\t") {
+				let sym = rest.Slice(5, rest.Len()).Trim()
+				let shouldSkip = sym == "__cplusplus"
+				skipStack.Push(shouldSkip)
+				continue
+			}
+			if rest.StartsWith("ifndef ") || rest.StartsWith("ifndef\t") {
+				skipStack.Push(false)
+				continue
+			}
+			if rest.StartsWith("if ") || rest.StartsWith("if\t") || rest.StartsWith("if(") {
+				let cond = rest.Slice(2, rest.Len()).Trim()
+				let shouldSkip = cond == "0" || cond.Contains("__cplusplus")
+				skipStack.Push(shouldSkip)
+				continue
+			}
+			if rest == "else" || rest.StartsWith("else ") || rest.StartsWith("else\t") {
+				if skipStack.Len() > 0 {
+					let idx = skipStack.Len() - 1
+					skipStack[idx] = !skipStack[idx]
+				}
+				continue
+			}
+			if rest.StartsWith("elif ") || rest.StartsWith("elif\t") || rest.StartsWith("elif(") {
+				if skipStack.Len() > 0 {
+					let idx = skipStack.Len() - 1
+					skipStack[idx] = true
+				}
+				continue
+			}
+			if rest == "endif" || rest.StartsWith("endif ") || rest.StartsWith("endif\t") {
+				if skipStack.Len() > 0 {
+					_ = skipStack.Pop()
+				}
+				continue
+			}
+
+			var skipping = false
+			for s in skipStack {
+				if s {
+					skipping = true
+					break
+				}
+			}
+			if skipping { continue }
+
+			if rest.StartsWith("define ") || rest.StartsWith("define\t") {
+				let body = rest.Slice(6, rest.Len()).TrimLeft()
+				var i: I64 = 0
+				for i < body.Len() && IsIdentCont(body.ByteAt(i)) {
+					i += 1
+				}
+				if i == 0 { continue }
+				let name = body.Slice(0, i)
+				// Function-like macro: `#define FOO(x) ...` (no whitespace before `(`)
+				if i < body.Len() && body.ByteAt(i) == b'(' { continue }
+				let valRaw = body.Slice(i, body.Len()).Trim()
+				if valRaw.Len() == 0 { continue }
+				if valRaw.ByteAt(0) == b'"' && valRaw.Len() >= 2 && valRaw.ByteAt(valRaw.Len() - 1) == b'"' {
+					let inner = UnescapeCString(valRaw.Slice(1, valRaw.Len() - 1))
+					consts.Push(CConst{ name: name; value: .Str(inner); isUnsigned: false })
+				} else {
+					if let .Some(v) = EvalCConstExpr(valRaw, constMap) {
+						constMap.Set(name, v)
+						consts.Push(CConst{ name: name; value: .Int(v); isUnsigned: HasUnsignedSuffix(valRaw) })
+					}
+				}
+			}
+			continue
+		}
+
+		var skipping = false
+		for s in skipStack {
+			if s {
+				skipping = true
+				break
+			}
+		}
+		if !skipping {
+			sb.Append(line)
+			sb.Append("\n")
+		}
+	}
+
+	PreprocResult{ cleanCode: sb.Build(); consts: consts; constMap: constMap }
+}
+
+// --- Lexer ---
+
+fun LexC(src: String) -> List[CTok] {
+	let toks: List[CTok] = []
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = src.ByteAt(i)
+		if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+			i += 1
+			continue
+		}
+		if b == b'"' {
+			i += 1
+			let start = i
+			for i < n {
+				let c = src.ByteAt(i)
+				if c == b'\\' && i + 1 < n {
+					i += 2
+				} else if c == b'"' {
+					break
+				} else {
+					i += 1
+				}
+			}
+			let text = UnescapeCString(src.Slice(start, i))
+			if i < n && src.ByteAt(i) == b'"' {
+				i += 1
+			}
+			toks.Push(CTok{ kind: .StrLit; text: text; intVal: 0 })
+			continue
+		}
+		if b == b'\'' {
+			i += 1
+			var ch: I64 = 0
+			if i < n && src.ByteAt(i) == b'\\' && i + 1 < n {
+				i += 1
+				let e = src.ByteAt(i)
+				ch = if e == b'n' {
+					10
+				} else if e == b'r' {
+					13
+				} else if e == b't' {
+					9
+				} else if e == b'0' {
+					0
+				} else {
+					e as I64
+				}
+				i += 1
+			} else if i < n {
+				ch = src.ByteAt(i) as I64
+				i += 1
+			}
+			if i < n && src.ByteAt(i) == b'\'' {
+				i += 1
+			}
+			toks.Push(CTok{ kind: .IntLit; text: I64ToString(ch); intVal: ch })
+			continue
+		}
+		if IsIdentStart(b) {
+			let start = i
+			for i < n && IsIdentCont(src.ByteAt(i)) {
+				i += 1
+			}
+			toks.Push(CTok{ kind: .Ident; text: src.Slice(start, i); intVal: 0 })
+			continue
+		}
+		if IsDigit(b) {
+			let start = i
+			for i < n && (IsIdentCont(src.ByteAt(i)) || src.ByteAt(i) == b'.') {
+				i += 1
+			}
+			let lit = src.Slice(start, i)
+			let v = ParseCIntLiteral(lit) ?? 0
+			toks.Push(CTok{ kind: .IntLit; text: lit; intVal: v })
+			continue
+		}
+		if b == b'.' && i + 2 < n && src.ByteAt(i + 1) == b'.' && src.ByteAt(i + 2) == b'.' {
+			toks.Push(CTok{ kind: .Sym; text: "..."; intVal: 0 })
+			i += 3
+			continue
+		}
+		if i + 1 < n {
+			let b2 = src.ByteAt(i + 1)
+			if b == b'<' && b2 == b'<' || b == b'>' && b2 == b'>' || b == b'=' && b2 == b'=' || b == b'!' && b2 == b'=' || b == b'<' && b2 == b'=' || b == b'>' && b2 == b'=' || b == b'&' && b2 == b'&' || b == b'|' && b2 == b'|' {
+				toks.Push(CTok{ kind: .Sym; text: src.Slice(i, i + 2); intVal: 0 })
+				i += 2
+				continue
+			}
+		}
+		toks.Push(CTok{ kind: .Sym; text: src.Slice(i, i + 1); intVal: 0 })
+		i += 1
+	}
+	toks.Push(CTok{ kind: .Eof; text: ""; intVal: 0 })
+	toks
+}
+
+// --- Parser ---
+
+fun IsNoiseQualifier(s: String) -> Bool {
+	match s {
+		"const" | "volatile" | "restrict" | "__restrict" | "__restrict__" | "extern" | "static" | "inline" | "__inline" | "__inline__" | "register" | "auto" | "_Nonnull" | "_Nullable" | "_Null_unspecified" | "WINAPI" | "APIENTRY" | "CALLBACK" | "__cdecl" | "__stdcall" | "__fastcall" | "RLAPI" | "RMAPI" | "SDL_DECLSPEC" | "SDLCALL" | "SDL_FORCE_INLINE" | "SDL_MALLOC" | "SDL_RETURNS_NONNULL" | "SDL_PRINTF_FORMAT_STRING" | "SDL_SCANF_FORMAT_STRING" | "ZSTDLIB_API" | "ZSTDLIB_VISIBLE" | "ZSTDLIB_STATIC_API" | "ZSTDLIB_HIDDEN" | "ZSTD_API" | "EXPORT" | "DLL_EXPORT" => true
+		_ => false
+	}
+}
+
+fun IsNoiseMacroWithArgs(s: String) -> Bool {
+	match s {
+		"__attribute__" | "__declspec" | "_Alignas" | "ZSTD_DEPRECATED" | "SDL_IN_BYTECAP" | "SDL_OUT_BYTECAP" | "SDL_INOUT_Z_CAP" | "SDL_OUT_Z_BYTECAP" | "SDL_PRINTF_VARARG_FUNC" | "SDL_PRINTF_VARARG_FUNCV" | "SDL_SCANF_VARARG_FUNC" | "SDL_ALLOC_SIZE" | "SDL_ALLOC_SIZE2" | "SDL_ACQUIRE" | "SDL_RELEASE" | "DEPRECATED" => true
+		_ => false
+	}
+}
+
+fun IsTypeKeyword(s: String) -> Bool {
+	match s {
+		"void" | "bool" | "_Bool" | "char" | "short" | "int" | "long" | "signed" | "unsigned" | "float" | "double" | "struct" | "union" | "enum" => true
+		_ => false
+	}
+}
+
+struct ParamListResult {
+	params: List[CParam]
+	isVariadic: Bool
+}
+
+struct CParser {
+	toks: List[CTok]
+	pos: I64
+	ir: HeaderIr
+	constMap: Map[String, I64]
+	recordIndex: Map[String, I64]
+}
+
+def CParser {
+	fun Cur(self) -> CTok {
+		if self.pos < self.toks.Len() { return self.toks[self.pos] }
+		CTok{ kind: .Eof; text: ""; intVal: 0 }
+	}
+
+	fun Peek(self, offset: I64) -> CTok {
+		let idx = self.pos + offset
+		if idx >= 0 && idx < self.toks.Len() { return self.toks[idx] }
+		CTok{ kind: .Eof; text: ""; intVal: 0 }
+	}
+
+	fun IsEof(self) -> Bool {
+		match self.Cur().kind {
+			.Eof => true
+			_ => false
+		}
+	}
+
+	fun IsSym(self, s: String) -> Bool {
+		match self.Cur().kind {
+			.Sym => self.Cur().text == s
+			_ => false
+		}
+	}
+
+	fun IsIdent(self, s: String) -> Bool {
+		match self.Cur().kind {
+			.Ident => self.Cur().text == s
+			_ => false
+		}
+	}
+
+	fun Advance(var self) -> CTok {
+		let t = self.Cur()
+		if !self.IsEof() {
+			self.pos += 1
+		}
+		t
+	}
+
+	fun ExpectSym(var self, s: String) -> Bool {
+		if self.IsSym(s) {
+			self.pos += 1
+			return true
+		}
+		false
+	}
+
+	fun SkipBalanced(var self, openSym: String, closeSym: String) {
+		if !self.IsSym(openSym) { return }
+		var depth: I64 = 0
+		for !self.IsEof() {
+			if self.IsSym(openSym) {
+				depth += 1
+				self.pos += 1
+			} else if self.IsSym(closeSym) {
+				depth -= 1
+				self.pos += 1
+				if depth <= 0 { break }
+			} else {
+				self.pos += 1
+			}
+		}
+	}
+
+	fun SkipQualifiers(var self) {
+		for !self.IsEof() {
+			match self.Cur().kind {
+				.Ident => {
+					let t = self.Cur().text
+					if IsNoiseQualifier(t) {
+						self.pos += 1
+						continue
+					}
+					if IsNoiseMacroWithArgs(t) {
+						self.pos += 1
+						if self.IsSym("(") {
+							self.SkipBalanced("(", ")")
+						}
+						continue
+					}
+					break
+				}
+				_ => break
+			}
+		}
+	}
+
+	fun SkipToStatementEnd(var self) {
+		for !self.IsEof() {
+			if self.IsSym(";") {
+				self.pos += 1
+				return
+			}
+			if self.IsSym("{") {
+				self.SkipBalanced("{", "}")
+				return
+			}
+			self.pos += 1
+		}
+	}
+
+	fun RegisterRecord(var self, rec: CRecord) {
+		if rec.name.Len() == 0 { return }
+		if let .Some(idx) = self.recordIndex.Get(rec.name) {
+			// Upgrade opaque forward declaration when full definition arrives.
+			if self.ir.records[idx].isOpaque && !rec.isOpaque {
+				self.ir.records[idx] = rec
+			}
+			return
+		}
+		let idx = self.ir.records.Len()
+		self.ir.records.Push(rec)
+		self.recordIndex.Set(rec.name, idx)
+	}
+
+	/// Collects raw expression tokens until one of the stop symbols (respecting nesting) and evaluates via `EvalCConstExpr`.
+
+	fun ParseAndEvalExpr(var self, stop1: String, stop2: String) -> ?I64 {
+		let sb = StringBuilder.New()
+		var parenDepth: I64 = 0
+		var bracketDepth: I64 = 0
+		for !self.IsEof() {
+			if parenDepth == 0 && bracketDepth == 0 {
+				if self.IsSym(stop1) || stop2.Len() > 0 && self.IsSym(stop2) { break }
+			}
+			if self.IsSym("(") {
+				parenDepth += 1
+			}
+			if self.IsSym(")") {
+				if parenDepth == 0 { break }
+				parenDepth -= 1
+			}
+			if self.IsSym("[") {
+				bracketDepth += 1
+			}
+			if self.IsSym("]") {
+				if bracketDepth == 0 { break }
+				bracketDepth -= 1
+			}
+			let t = self.Advance()
+			sb.Append(t.text)
+			sb.Append(" ")
+		}
+		EvalCConstExpr(sb.Build().Trim(), self.constMap)
+	}
+
+	/// Parses a base C type specifier (without pointer stars or array suffixes).
+
+	fun ParseBaseType(var self) -> ?^CType {
+		self.SkipQualifiers()
+		if self.IsEof() { return .None }
+
+		// Handle `struct Foo`, `union Foo`, `enum Foo`
+		if self.IsIdent("struct") || self.IsIdent("union") || self.IsIdent("enum") {
+			let kw = self.Advance().text
+			self.SkipQualifiers()
+			var tag = ""
+			match self.Cur().kind {
+				.Ident => {
+					tag = self.Advance().text
+				}
+				_ => {}
+			}
+			if kw == "enum" {
+				if self.IsSym("{") {
+					let items = self.ParseEnumBody()
+					if tag.Len() > 0 {
+						self.ir.enums.Push(CEnum{ name: tag; items: items })
+						return .Some(box CType.Named(tag))
+					}
+					self.ir.enums.Push(CEnum{ name: ""; items: items })
+				}
+				if tag.Len() > 0 { return .Some(box CType.Named(tag)) }
+				return .Some(box CType.Int)
+			}
+			let isUnion = kw == "union"
+			if self.IsSym("{") {
+				let fields = self.ParseRecordBody()
+				if tag.Len() > 0 {
+					self.RegisterRecord(CRecord{
+						name: tag
+						isUnion: isUnion
+						isOpaque: false
+						fields: fields
+					})
+					return .Some(box CType.Named(tag))
+				}
+				return .Some(box CType.Void)
+			}
+			if tag.Len() > 0 {
+				// Forward reference to struct/union
+				self.RegisterRecord(CRecord{
+					name: tag
+					isUnion: isUnion
+					isOpaque: true
+					fields: []
+				})
+				return .Some(box CType.Named(tag))
+			}
+			return .None
+		}
+
+		// Collect built-in scalar type modifiers (signed/unsigned/short/long/int/char/float/double/void/bool)
+		var isSigned = false
+		var isUnsigned = false
+		var shortCount: I64 = 0
+		var longCount: I64 = 0
+		var hasInt = false
+		var hasChar = false
+		var hasFloat = false
+		var hasDouble = false
+		var hasVoid = false
+		var hasBool = false
+		var matchedAny = false
+
+		for !self.IsEof() {
+			self.SkipQualifiers()
+			match self.Cur().kind {
+				.Ident => {
+					let w = self.Cur().text
+					if w == "signed" {
+						isSigned = true
+						matchedAny = true
+						self.pos += 1
+					} else if w == "unsigned" {
+						isUnsigned = true
+						matchedAny = true
+						self.pos += 1
+					} else if w == "short" {
+						shortCount += 1
+						matchedAny = true
+						self.pos += 1
+					} else if w == "long" {
+						longCount += 1
+						matchedAny = true
+						self.pos += 1
+					} else if w == "int" {
+						hasInt = true
+						matchedAny = true
+						self.pos += 1
+					} else if w == "char" {
+						hasChar = true
+						matchedAny = true
+						self.pos += 1
+					} else if w == "float" {
+						hasFloat = true
+						matchedAny = true
+						self.pos += 1
+					} else if w == "double" {
+						hasDouble = true
+						matchedAny = true
+						self.pos += 1
+					} else if w == "void" {
+						hasVoid = true
+						matchedAny = true
+						self.pos += 1
+					} else if w == "bool" || w == "_Bool" {
+						hasBool = true
+						matchedAny = true
+						self.pos += 1
+					} else {
+						break
+					}
+				}
+				_ => break
+			}
+		}
+
+		if matchedAny {
+			if hasVoid { return .Some(box CType.Void) }
+			if hasBool { return .Some(box CType.Bool) }
+			if hasFloat { return .Some(box CType.Float) }
+			if hasDouble { return .Some(box CType.Double) }
+			if hasChar {
+				if isUnsigned { return .Some(box CType.UChar) }
+				if isSigned { return .Some(box CType.SChar) }
+				return .Some(box CType.Char)
+			}
+			if shortCount > 0 {
+				return .Some(if isUnsigned { box CType.UShort } else { box CType.Short })
+			}
+			if longCount >= 2 {
+				return .Some(if isUnsigned { box CType.ULongLong } else { box CType.LongLong })
+			}
+			if longCount == 1 {
+				return .Some(if isUnsigned { box CType.ULong } else { box CType.Long })
+			}
+			if hasInt || isSigned || isUnsigned {
+				return .Some(if isUnsigned { box CType.UInt } else { box CType.Int })
+			}
+		}
+
+		// Named typedef / scalar alias
+		match self.Cur().kind {
+			.Ident => {
+				let name = self.Advance().text
+				return .Some(ParseNamedScalarOrType(name))
+			}
+			_ => .None
+		}
+	}
+
+	fun ParsePointers(var self, base: ^CType) -> ^CType {
+		var ty = base
+		for !self.IsEof() {
+			self.SkipQualifiers()
+			if self.ExpectSym("*") {
+				ty = box CType.Pointer(ty)
+			} else {
+				break
+			}
+		}
+		self.SkipQualifiers()
+		ty
+	}
+
+	fun ParseArraySuffixes(var self, elemTy: ^CType) -> ^CType {
+		let dims: List[I64] = []
+		for self.IsSym("[") {
+			self.pos += 1
+			if self.IsSym("]") {
+				self.pos += 1
+				dims.Push(0)
+			} else {
+				let len = self.ParseAndEvalExpr("]", "") ?? 0
+				_ = self.ExpectSym("]")
+				dims.Push(len)
+			}
+		}
+		var ty = elemTy
+		var i = dims.Len() - 1
+		for i >= 0 {
+			ty = box CType.Array(ty, dims[i])
+			i -= 1
+		}
+		ty
+	}
+
+	fun ParseEnumBody(var self) -> List[CEnumItem] {
+		let items: List[CEnumItem] = []
+		if !self.ExpectSym("{") { return items }
+		var nextVal: I64 = 0
+		for !self.IsEof() && !self.IsSym("}") {
+			self.SkipQualifiers()
+			if self.IsSym("}") { break }
+			match self.Cur().kind {
+				.Ident => {
+					let itemName = self.Advance().text
+					self.SkipQualifiers()
+					if self.ExpectSym("=") {
+						if let .Some(v) = self.ParseAndEvalExpr(",", "}") {
+							nextVal = v
+						}
+					}
+					items.Push(CEnumItem{ name: itemName; value: nextVal })
+					self.constMap.Set(itemName, nextVal)
+					nextVal += 1
+					_ = self.ExpectSym(",")
+				}
+				_ => {
+					self.pos += 1
+				}
+			}
+		}
+		_ = self.ExpectSym("}")
+		items
+	}
+
+	fun ParseParamList(var self) -> ParamListResult {
+		let params: List[CParam] = []
+		var isVariadic = false
+		if !self.ExpectSym("(") {
+			return ParamListResult{ params: params; isVariadic: false }
+		}
+		self.SkipQualifiers()
+		if self.IsSym(")") {
+			self.pos += 1
+			return ParamListResult{ params: params; isVariadic: false }
+		}
+		// Special case `(void)`
+		if self.IsIdent("void") && self.Peek(1).text == ")" {
+			self.pos += 2
+			return ParamListResult{ params: params; isVariadic: false }
+		}
+		for !self.IsEof() && !self.IsSym(")") {
+			self.SkipQualifiers()
+			if self.IsSym("...") {
+				isVariadic = true
+				self.pos += 1
+				_ = self.ExpectSym(",")
+				continue
+			}
+			let baseOpt = self.ParseBaseType()
+			let baseTy = match baseOpt {
+				.Some(t) => t
+				.None => {
+					// Skip malformed token
+					self.pos += 1
+					continue
+				}
+			}
+			let ptrTy = self.ParsePointers(baseTy)
+			// Check for function pointer parameter: `ret (*name)(p1, p2)` or `ret (*)(p1, p2)`
+			if self.IsSym("(") && self.Peek(1).text == "*" {
+				self.pos += 2 // '(' '*'
+				self.SkipQualifiers()
+				var pName = ""
+				match self.Cur().kind {
+					.Ident => {
+						pName = self.Advance().text
+					}
+					_ => {}
+				}
+				_ = self.ExpectSym(")")
+				let fnRes = self.ParseParamList()
+				let fnParamTypes: List[^CType] = []
+				for fp in fnRes.params {
+					fnParamTypes.Push(fp.ty)
+				}
+				params.Push(CParam{ name: pName; ty: box CType.FuncPtr(ptrTy, fnParamTypes) })
+			} else {
+				var pName = ""
+				match self.Cur().kind {
+					.Ident => {
+						pName = self.Advance().text
+					}
+					_ => {}
+				}
+				var finalTy = ptrTy
+				// Array parameter decays to pointer in C
+				if self.IsSym("[") {
+					for self.IsSym("[") {
+						self.SkipBalanced("[", "]")
+					}
+					finalTy = box CType.Pointer(ptrTy)
+				}
+				params.Push(CParam{ name: pName; ty: finalTy })
+			}
+			self.SkipQualifiers()
+			if !self.ExpectSym(",") { break }
+		}
+		_ = self.ExpectSym(")")
+		ParamListResult{ params: params; isVariadic: isVariadic }
+	}
+
+	fun ParseRecordBody(var self) -> List[CField] {
+		let fields: List[CField] = []
+		if !self.ExpectSym("{") { return fields }
+		for !self.IsEof() && !self.IsSym("}") {
+			self.SkipQualifiers()
+			if self.IsSym("}") { break }
+			if self.IsSym(";") {
+				self.pos += 1
+				continue
+			}
+			// Handle anonymous nested struct/union: flatten fields if no field name follows `}`
+			if (self.IsIdent("struct") || self.IsIdent("union")) && self.Peek(1).text == "{" {
+				self.pos += 1
+				let nested = self.ParseRecordBody()
+				if self.IsSym(";") {
+					for nf in nested {
+						fields.Push(nf)
+					}
+					self.pos += 1
+					continue
+				}
+				// Named inline anonymous struct/union field -> skip to `;`
+				self.SkipToStatementEnd()
+				continue
+			}
+			let baseOpt = self.ParseBaseType()
+			let baseTy = match baseOpt {
+				.Some(t) => t
+				.None => {
+					self.SkipToStatementEnd()
+					continue
+				}
+			}
+			// Support comma-separated declarators: `unsigned char r, g, b, a;`
+			for !self.IsEof() && !self.IsSym(";") && !self.IsSym("}") {
+				let ptrTy = self.ParsePointers(baseTy)
+				if self.IsSym("(") && self.Peek(1).text == "*" {
+					self.pos += 2 // '(' '*'
+					self.SkipQualifiers()
+					var fName = ""
+					match self.Cur().kind {
+						.Ident => {
+							fName = self.Advance().text
+						}
+						_ => {}
+					}
+					_ = self.ExpectSym(")")
+					let fnRes = self.ParseParamList()
+					let fnParamTypes: List[^CType] = []
+					for fp in fnRes.params {
+						fnParamTypes.Push(fp.ty)
+					}
+					if fName.Len() > 0 {
+						fields.Push(CField{ name: fName; ty: box CType.FuncPtr(ptrTy, fnParamTypes) })
+					}
+				} else {
+					var fName = ""
+					match self.Cur().kind {
+						.Ident => {
+							fName = self.Advance().text
+						}
+						_ => {}
+					}
+					let arrTy = self.ParseArraySuffixes(ptrTy)
+					// Skip optional bitfield `: width`
+					if self.ExpectSym(":") {
+						_ = self.ParseAndEvalExpr(",", ";")
+					}
+					if fName.Len() > 0 {
+						fields.Push(CField{ name: fName; ty: arrTy })
+					}
+				}
+				self.SkipQualifiers()
+				if !self.ExpectSym(",") { break }
+			}
+			_ = self.ExpectSym(";")
+		}
+		_ = self.ExpectSym("}")
+		fields
+	}
+
+	fun ParseTypedef(var self) {
+		self.pos += 1 // 'typedef'
+		self.SkipQualifiers()
+
+		// `typedef enum [Tag] { ... } Alias;`
+		if self.IsIdent("enum") {
+			self.pos += 1
+			self.SkipQualifiers()
+			var tag = ""
+			match self.Cur().kind {
+				.Ident => {
+					tag = self.Advance().text
+				}
+				_ => {}
+			}
+			if self.IsSym("{") {
+				let items = self.ParseEnumBody()
+				self.SkipQualifiers()
+				var alias = ""
+				match self.Cur().kind {
+					.Ident => {
+						alias = self.Advance().text
+					}
+					_ => {}
+				}
+				_ = self.ExpectSym(";")
+				let primary = if alias.Len() > 0 { alias } else { tag }
+				self.ir.enums.Push(CEnum{ name: primary; items: items })
+				if tag.Len() > 0 && alias.Len() > 0 && tag != alias {
+					self.ir.typedefs.Push(CTypedef{ name: tag; target: box CType.Named(alias) })
+				}
+				return
+			}
+			// `typedef enum Tag Alias;`
+			var alias = ""
+			match self.Cur().kind {
+				.Ident => {
+					alias = self.Advance().text
+				}
+				_ => {}
+			}
+			_ = self.ExpectSym(";")
+			if alias.Len() > 0 && tag.Len() > 0 && alias != tag {
+				self.ir.typedefs.Push(CTypedef{ name: alias; target: box CType.Named(tag) })
+			}
+			return
+		}
+
+		// `typedef struct|union [Tag] [{ ... }] [*] Alias;`
+		if self.IsIdent("struct") || self.IsIdent("union") {
+			let isUnion = self.Advance().text == "union"
+			self.SkipQualifiers()
+			var tag = ""
+			match self.Cur().kind {
+				.Ident => {
+					tag = self.Advance().text
+				}
+				_ => {}
+			}
+			if self.IsSym("{") {
+				let fields = self.ParseRecordBody()
+				self.SkipQualifiers()
+				let ptrTy = self.ParsePointers(box CType.Named(tag))
+				var alias = ""
+				match self.Cur().kind {
+					.Ident => {
+						alias = self.Advance().text
+					}
+					_ => {}
+				}
+				_ = self.ExpectSym(";")
+				let isPtrAlias = match *ptrTy {
+					.Pointer(_) => true
+					_ => false
+				}
+				if isPtrAlias && alias.Len() > 0 {
+					let recName = if tag.Len() > 0 { tag } else { alias + "_s" }
+					self.RegisterRecord(CRecord{
+						name: recName
+						isUnion: isUnion
+						isOpaque: false
+						fields: fields
+					})
+					self.ir.typedefs.Push(CTypedef{ name: alias; target: box CType.Pointer(box CType.Named(recName)) })
+				} else {
+					let recName = if alias.Len() > 0 { alias } else { tag }
+					self.RegisterRecord(CRecord{
+						name: recName
+						isUnion: isUnion
+						isOpaque: false
+						fields: fields
+					})
+					if tag.Len() > 0 && alias.Len() > 0 && tag != alias {
+						self.ir.typedefs.Push(CTypedef{ name: tag; target: box CType.Named(alias) })
+					}
+				}
+				return
+			}
+			// Forward / opaque typedef: `typedef struct Foo Foo;` or `typedef struct Foo *FooPtr;`
+			let baseRec = box CType.Named(tag)
+			let targetTy = self.ParsePointers(baseRec)
+			var alias = ""
+			match self.Cur().kind {
+				.Ident => {
+					alias = self.Advance().text
+				}
+				_ => {}
+			}
+			_ = self.ExpectSym(";")
+			let isPtrAlias = match *targetTy {
+				.Pointer(_) => true
+				_ => false
+			}
+			if tag.Len() > 0 {
+				self.RegisterRecord(CRecord{
+					name: tag
+					isUnion: isUnion
+					isOpaque: true
+					fields: []
+				})
+			}
+			if alias.Len() > 0 {
+				if isPtrAlias {
+					self.ir.typedefs.Push(CTypedef{ name: alias; target: targetTy })
+				} else if alias != tag {
+					self.ir.typedefs.Push(CTypedef{ name: alias; target: baseRec })
+				}
+			}
+			return
+		}
+
+		// Regular typedef or function-pointer typedef
+		let baseOpt = self.ParseBaseType()
+		let baseTy = match baseOpt {
+			.Some(t) => t
+			.None => {
+				self.SkipToStatementEnd()
+				return
+			}
+		}
+		let ptrTy = self.ParsePointers(baseTy)
+
+		// Function pointer typedef: `typedef ret (*FnName)(p1, p2);`
+		if self.IsSym("(") && self.Peek(1).text == "*" {
+			self.pos += 2 // '(' '*'
+			self.SkipQualifiers()
+			var fnName = ""
+			match self.Cur().kind {
+				.Ident => {
+					fnName = self.Advance().text
+				}
+				_ => {}
+			}
+			_ = self.ExpectSym(")")
+			let fnRes = self.ParseParamList()
+			_ = self.ExpectSym(";")
+			let fnParamTypes: List[^CType] = []
+			for fp in fnRes.params {
+				fnParamTypes.Push(fp.ty)
+			}
+			if fnName.Len() > 0 {
+				self.ir.typedefs.Push(CTypedef{ name: fnName; target: box CType.FuncPtr(ptrTy, fnParamTypes) })
+			}
+			return
+		}
+
+		var alias = ""
+		match self.Cur().kind {
+			.Ident => {
+				alias = self.Advance().text
+			}
+			_ => {}
+		}
+		let fullTy = self.ParseArraySuffixes(ptrTy)
+		_ = self.ExpectSym(";")
+		if alias.Len() > 0 {
+			self.ir.typedefs.Push(CTypedef{ name: alias; target: fullTy })
+		}
+	}
+
+	fun ParseTopLevel(var self) {
+		var externCDepth: I64 = 0
+		for !self.IsEof() {
+			// Handle `extern "C" {`
+			if self.IsIdent("extern") {
+				match self.Peek(1).kind {
+					.StrLit => {
+						if self.Peek(1).text == "C" && self.Peek(2).text == "{" {
+							self.pos += 3
+							externCDepth += 1
+							continue
+						}
+					}
+					_ => {}
+				}
+			}
+			if self.IsSym("}") {
+				if externCDepth > 0 {
+					externCDepth -= 1
+				}
+				self.pos += 1
+				continue
+			}
+			if self.IsSym(";") {
+				self.pos += 1
+				continue
+			}
+
+			self.SkipQualifiers()
+			if self.IsEof() || self.IsSym("}") || self.IsSym(";") { continue }
+
+			if self.IsIdent("typedef") {
+				self.ParseTypedef()
+				continue
+			}
+
+			// Standalone `enum [Tag] { ... };`
+			if self.IsIdent("enum") {
+				let savePos = self.pos
+				self.pos += 1
+				self.SkipQualifiers()
+				var tag = ""
+				match self.Cur().kind {
+					.Ident => {
+						tag = self.Advance().text
+					}
+					_ => {}
+				}
+				if self.IsSym("{") {
+					let items = self.ParseEnumBody()
+					_ = self.ExpectSym(";")
+					self.ir.enums.Push(CEnum{ name: tag; items: items })
+					continue
+				}
+				// Could be a function returning `enum Foo bar(...)`
+				self.pos = savePos
+			}
+
+			// Standalone `struct Tag { ... };` or `struct Tag;` or `union Tag { ... };`
+			if self.IsIdent("struct") || self.IsIdent("union") {
+				let savePos = self.pos
+				let isUnion = self.Advance().text == "union"
+				self.SkipQualifiers()
+				var tag = ""
+				match self.Cur().kind {
+					.Ident => {
+						tag = self.Advance().text
+					}
+					_ => {}
+				}
+				if self.IsSym("{") {
+					let fields = self.ParseRecordBody()
+					if self.IsSym(";") {
+						self.pos += 1
+						self.RegisterRecord(CRecord{
+							name: tag
+							isUnion: isUnion
+							isOpaque: false
+							fields: fields
+						})
+						continue
+					}
+				} else if self.IsSym(";") {
+					self.pos += 1
+					self.RegisterRecord(CRecord{
+						name: tag
+						isUnion: isUnion
+						isOpaque: true
+						fields: []
+					})
+					continue
+				}
+				// Could be a function returning `struct Foo *bar(...)`
+				self.pos = savePos
+			}
+
+			// Function prototype: `[RetType] [*] [CallConv] Name ( Params ) [Attrs] ;`
+			let startPos = self.pos
+			let retBaseOpt = self.ParseBaseType()
+			let retBase = match retBaseOpt {
+				.Some(t) => t
+				.None => {
+					self.pos += 1
+					continue
+				}
+			}
+			let retTy = self.ParsePointers(retBase)
+			self.SkipQualifiers()
+			var funcName = ""
+			match self.Cur().kind {
+				.Ident => {
+					funcName = self.Advance().text
+				}
+				_ => {
+					self.SkipToStatementEnd()
+					continue
+				}
+			}
+			self.SkipQualifiers()
+			if self.IsSym("(") {
+				let paramRes = self.ParseParamList()
+				self.SkipQualifiers()
+				// Skip inline function definitions `{ ... }`
+				if self.IsSym("{") {
+					self.SkipBalanced("{", "}")
+					continue
+				}
+				if self.IsSym(";") {
+					self.pos += 1
+					self.ir.funcs.Push(CFuncDecl{
+						name: funcName
+						ret: retTy
+						params: paramRes.params
+						isVariadic: paramRes.isVariadic
+					})
+					continue
+				}
+			}
+			// Fallback: advance past unrecognized declaration
+			if self.pos == startPos {
+				self.pos += 1
+			}
+			self.SkipToStatementEnd()
+		}
+	}
+}
+
+/// Maps well-known C typedef scalar names to dedicated `CType` variants, or `CType.Named`.
+pub fun ParseNamedScalarOrType(name: String) -> ^CType {
+	match name {
+		"void" => box CType.Void
+		"bool" | "_Bool" => box CType.Bool
+		"int8_t" | "Sint8" => box CType.I8
+		"uint8_t" | "Uint8" => box CType.U8
+		"int16_t" | "Sint16" => box CType.I16
+		"uint16_t" | "Uint16" => box CType.U16
+		"int32_t" | "Sint32" => box CType.I32
+		"uint32_t" | "Uint32" => box CType.U32
+		"int64_t" | "Sint64" => box CType.I64
+		"uint64_t" | "Uint64" => box CType.U64
+		"size_t" | "rsize_t" => box CType.Size
+		"ssize_t" | "ptrdiff_t" => box CType.SSize
+		"intptr_t" => box CType.IntPtr
+		"uintptr_t" => box CType.UIntPtr
+		_ => box CType.Named(name)
+	}
+}
+
+/// Parses C header source text into a `HeaderIr` using the built-in zero-dependency C parser.
+pub fun ParseCHeader(src: String) -> HeaderIr ! BindgenError {
+	let pre = PreprocessHeader(src)
+	let toks = LexC(pre.cleanCode)
+	var parser = CParser{
+		toks: toks
+		pos: 0
+		ir: HeaderIr.New()
+		constMap: pre.constMap
+		recordIndex: [:]
+	}
+	for c in pre.consts {
+		parser.ir.consts.Push(c)
+	}
+	parser.ParseTopLevel()
+	.Ok(parser.ir)
+}

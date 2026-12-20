@@ -1,0 +1,353 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.os
+import std.process
+import std.testing
+
+const REALISTIC_HEADER: String = """
+	#ifndef MULTI_LIB_H
+	#define MULTI_LIB_H
+
+	#define ZSTD_VERSION_MAJOR 1
+	#define ZSTD_VERSION_MINOR 5
+	#define ZSTD_VERSION_RELEASE 6
+	#define ZSTD_VERSION_NUMBER (ZSTD_VERSION_MAJOR * 100 * 100 + ZSTD_VERSION_MINOR * 100 + ZSTD_VERSION_RELEASE)
+	#define ZSTD_VERSION_STRING "1.5.6"
+	#define INTERNAL_SECRET 99
+
+	typedef enum ZSTD_strategy {
+		ZSTD_fast = 1,
+		ZSTD_dfast = 2,
+		ZSTD_greedy = 3
+	} ZSTD_strategy;
+
+	struct ZSTD_CCtx_s;
+	typedef struct ZSTD_CCtx_s ZSTD_CCtx;
+
+	typedef struct ZSTD_inBuffer_s {
+		const void *src;
+		size_t size;
+		size_t pos;
+		int type;
+	} ZSTD_inBuffer;
+
+	typedef union ZSTD_AnyVal {
+		int i;
+		double d;
+	} ZSTD_AnyVal;
+
+	typedef void (*ZSTD_ProgressFn)(size_t done, size_t total);
+
+	ZSTDLIB_API unsigned ZSTD_versionNumber(void);
+	ZSTDLIB_API size_t ZSTD_compress(void *dst, size_t dstCapacity, const void *src, size_t srcSize, int compressionLevel);
+	ZSTDLIB_API ZSTD_CCtx *ZSTD_createCCtx(void);
+	ZSTDLIB_API size_t ZSTD_freeCCtx(ZSTD_CCtx *cctx);
+	ZSTDLIB_API void ZSTD_setProgress(ZSTD_CCtx *cctx, ZSTD_ProgressFn cb);
+	ZSTDLIB_API void ZSTD_internalHelper(int in);
+
+	#endif
+	"""
+
+@Test
+fun TestPrefixFilteringAndRenaming(t: ^testing.Test) {
+	var cfg = BindgenConfig.Default()
+	cfg.mode = .Static
+	cfg.libName = "zstd"
+	cfg.allowPrefixes = ["ZSTD_"]
+	cfg.blockPrefixes = ["ZSTD_internal"]
+	cfg.stripPrefixes = ["ZSTD_"]
+	cfg.rename = .Pascal
+
+	let code = match GenerateFromHeader(REALISTIC_HEADER, cfg) {
+
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	t.Assert(code.Contains("pub const VERSION_NUMBER: I32 = 10506"))
+	t.Assert(code.Contains("pub const VERSION_STRING: String = \"1.5.6\""))
+	t.Assert(!code.Contains("INTERNAL_SECRET"))
+	t.Assert(!code.Contains("InternalHelper"))
+	t.Assert(code.Contains("pub fun VersionNumber() -> U32"))
+	t.Assert(code.Contains("pub fun Compress(dst: ?*ffi.CVoid, dstCapacity: USize, src: ?*ffi.CVoid, srcSize: USize, compressionLevel: I32) -> USize"))
+	t.Assert(code.Contains("pub type_: I32"))
+}
+
+@Test
+fun TestCliArgsParsing(t: ^testing.Test) {
+	let args: List[String] = ["--mode", "dynamic", "--input", "zstd.h", "--output", "zstd_ffi.lin", "--lib", "zstd", "--libs", "libzstd.dll,zstd.dll", "--env", "MY_ZSTD_LIB", "--allow-prefix", "ZSTD_", "--block-prefix", "ZSTD_internal", "--strip-prefix", "ZSTD_", "--rename", "keep"]
+	let opts = match ParseCliArgs(args) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(opts.inputPath, "zstd.h")
+	t.Equal(opts.outputPath, "zstd_ffi.lin")
+	t.Equal(opts.config.libName, "zstd")
+	t.Equal(opts.config.envVar, "MY_ZSTD_LIB")
+	t.Equal(opts.config.extraLibs.Len(), 2)
+	t.Equal(opts.config.allowPrefixes.Len(), 1)
+	t.Equal(opts.config.blockPrefixes.Len(), 1)
+	t.Equal(opts.config.stripPrefixes.Len(), 1)
+	let isDyn = match opts.config.mode {
+		.Dynamic => true
+		.Static => false
+	}
+	t.Assert(isDyn)
+	let isKeep = match opts.config.rename {
+		.Keep => true
+		.Pascal => false
+	}
+	t.Assert(isKeep)
+}
+
+fun FindLinBinary() -> ?String {
+	let home = os.Env("LIN_HOME")
+	if home.Len() > 0 {
+		let cand = if os.HostOS() == "windows" { home + "\\bin\\lin.exe" } else { home + "/bin/lin" }
+		if fs.Exists(cand) { return .Some(cand) }
+	}
+	if os.HostOS() == "windows" && fs.Exists("D:\\Projects\\lin\\.lin\\bin\\lin.exe") {
+		return .Some("D:\\Projects\\lin\\.lin\\bin\\lin.exe")
+	}
+	var cmd = process.Command.New("lin")
+	cmd.Arg("version")
+	match cmd.Output() {
+		.Ok(o) => if o.Success() { .Some("lin") } else { .None }
+		.Err(_) => .None
+	}
+}
+
+fun VerifyGeneratedLinFile(t: ^testing.Test, linBin: String, filePath: String, content: String) {
+	t.Assert(match fs.WriteText(filePath, content) {
+		.Ok(_) => true
+		.Err(e) => {
+			t.Fail("failed to write " + filePath + ": " + e.message)
+			false
+		}
+	})
+
+	var fmtCmd = process.Command.New(linBin)
+	fmtCmd.Arg("fmt")
+	fmtCmd.Arg("--check")
+	fmtCmd.Arg(filePath)
+	match fmtCmd.Output() {
+		.Ok(o) => {
+			if !o.Success() {
+				t.Fail("lin fmt --check failed on " + filePath + ":\n" + o.stdout + "\n" + o.stderr)
+			}
+		}
+		.Err(e) => t.Fail("failed to run lin fmt: " + e.message)
+	}
+
+	var chkCmd = process.Command.New(linBin)
+	chkCmd.Arg("check")
+	chkCmd.Arg("--deny-warnings")
+	chkCmd.Arg(filePath)
+	match chkCmd.Output() {
+		.Ok(o) => {
+			if !o.Success() {
+				t.Fail("lin check --deny-warnings failed on " + filePath + ":\n" + o.stdout + "\n" + o.stderr)
+			}
+		}
+		.Err(e) => t.Fail("failed to run lin check: " + e.message)
+	}
+}
+
+@Test
+fun TestGeneratedCodePassesLinCheckAndFmt(t: ^testing.Test) {
+	let linBin = match FindLinBinary() {
+		.Some(p) => p
+		.None => {
+			return
+		}
+	}
+
+	let tmpDir = ".lin/tmp/bindgen_verify"
+	_ = fs.EnsureDir(tmpDir)
+
+	// 1. Static mode (PascalCase) from built-in C parser
+	var staticCfg = BindgenConfig.Default()
+	staticCfg.mode = .Static
+	staticCfg.libName = "zstd"
+	staticCfg.allowPrefixes = ["ZSTD_"]
+	staticCfg.blockPrefixes = ["ZSTD_internal"]
+	staticCfg.stripPrefixes = ["ZSTD_"]
+	staticCfg.rename = .Pascal
+	let staticOut = match GenerateFromHeader(REALISTIC_HEADER, staticCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	VerifyGeneratedLinFile(t, linBin, tmpDir + "/zstd_static.lin", staticOut)
+
+	// 2. Dynamic mode (PascalCase) from built-in C parser
+	var dynCfg = BindgenConfig.Default()
+	dynCfg.mode = .Dynamic
+	dynCfg.libName = "zstd"
+	dynCfg.envVar = "LIN_ZSTD_LIB"
+	dynCfg.extraLibs = ["libzstd.dll", "zstd.dll"]
+	dynCfg.allowPrefixes = ["ZSTD_"]
+	dynCfg.blockPrefixes = ["ZSTD_internal"]
+	dynCfg.stripPrefixes = ["ZSTD_"]
+	dynCfg.rename = .Pascal
+	let dynOut = match GenerateFromHeader(REALISTIC_HEADER, dynCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	VerifyGeneratedLinFile(t, linBin, tmpDir + "/zstd_dynamic.lin", dynOut)
+
+	// 3. Dynamic mode (Keep) from Clang AST JSON fixture
+	var keepCfg = BindgenConfig.Default()
+	keepCfg.mode = .Dynamic
+	keepCfg.libName = "demo"
+	keepCfg.rename = .Keep
+	let keepOut = match GenerateFromClangJson(CLANG_AST_FIXTURE, keepCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	VerifyGeneratedLinFile(t, linBin, tmpDir + "/demo_clang_dynamic.lin", keepOut)
+}
+
+const RAYLIB_HEADER: String = """
+	#ifndef RAYLIB_H
+	#define RAYLIB_H
+
+	#define RAYLIB_VERSION "5.5"
+	#define FLAG_VSYNC_HINT 0x00000040
+	#define FLAG_WINDOW_RESIZABLE 0x00000004
+
+	typedef struct Vector2 {
+		float x;
+		float y;
+	} Vector2;
+
+	typedef struct Color {
+		unsigned char r, g, b, a;
+	} Color;
+
+	typedef struct Rectangle {
+		float x;
+		float y;
+		float width;
+		float height;
+	} Rectangle;
+
+	typedef enum KeyboardKey {
+		KEY_NULL = 0,
+		KEY_SPACE = 32,
+		KEY_ESCAPE = 256
+	} KeyboardKey;
+
+	RLAPI void InitWindow(int width, int height, const char *title);
+	RLAPI void CloseWindow(void);
+	RLAPI bool WindowShouldClose(void);
+	RLAPI void BeginDrawing(void);
+	RLAPI void EndDrawing(void);
+	RLAPI void ClearBackground(Color color);
+	RLAPI void DrawRectangleRec(Rectangle rec, Color color);
+	RLAPI bool IsKeyPressed(int key);
+
+	#endif
+	"""
+const SDL3_HEADER: String = """
+	#ifndef SDL3_H
+	#define SDL3_H
+
+	#define SDL_INIT_VIDEO ((Uint32)0x00000020u)
+	#define SDL_INIT_EVENTS ((Uint32)0x00004000u)
+	#define SDL_WINDOW_RESIZABLE ((Uint64)0x0000000000000020ull)
+
+	typedef Uint32 SDL_InitFlags;
+	typedef Uint64 SDL_WindowFlags;
+
+	typedef struct SDL_Window SDL_Window;
+	typedef struct SDL_Renderer SDL_Renderer;
+
+	typedef struct SDL_Rect {
+		int x, y, w, h;
+	} SDL_Rect;
+
+	typedef union SDL_Event {
+		Uint32 type;
+		Uint8 padding[128];
+	} SDL_Event;
+
+	extern SDL_DECLSPEC bool SDLCALL SDL_Init(SDL_InitFlags flags);
+	extern SDL_DECLSPEC void SDLCALL SDL_Quit(void);
+	extern SDL_DECLSPEC SDL_Window * SDLCALL SDL_CreateWindow(const char *title, int w, int h, SDL_WindowFlags flags);
+	extern SDL_DECLSPEC void SDLCALL SDL_DestroyWindow(SDL_Window *window);
+	extern SDL_DECLSPEC bool SDLCALL SDL_PollEvent(SDL_Event *event);
+	extern SDL_DECLSPEC void SDLCALL SDL_Log(const char *fmt, ...);
+
+	#endif
+	"""
+
+@Test
+fun TestRaylibAndSdl3HeadersPassLinCheckAndFmt(t: ^testing.Test) {
+	let linBin = match FindLinBinary() {
+		.Some(p) => p
+		.None => {
+			return
+		}
+	}
+	let tmpDir = ".lin/tmp/bindgen_verify"
+	_ = fs.EnsureDir(tmpDir)
+
+	var rlCfg = BindgenConfig.Default()
+	rlCfg.mode = .Dynamic
+	rlCfg.libName = "raylib"
+	rlCfg.rename = .Pascal
+	let rlOut = match GenerateFromHeader(RAYLIB_HEADER, rlCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	VerifyGeneratedLinFile(t, linBin, tmpDir + "/raylib_dynamic.lin", rlOut)
+
+	var sdlCfg = BindgenConfig.Default()
+	sdlCfg.mode = .Dynamic
+	sdlCfg.libName = "SDL3"
+	sdlCfg.allowPrefixes = ["SDL_"]
+	sdlCfg.stripPrefixes = ["SDL_"]
+	sdlCfg.rename = .Pascal
+	let sdlOut = match GenerateFromHeader(SDL3_HEADER, sdlCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	VerifyGeneratedLinFile(t, linBin, tmpDir + "/sdl3_dynamic.lin", sdlOut)
+
+	var sdlStaticCfg = BindgenConfig.Default()
+	sdlStaticCfg.mode = .Static
+	sdlStaticCfg.libName = "SDL3"
+	sdlStaticCfg.allowPrefixes = ["SDL_"]
+	sdlStaticCfg.stripPrefixes = ["SDL_"]
+	sdlStaticCfg.rename = .Pascal
+	let sdlStaticOut = match GenerateFromHeader(SDL3_HEADER, sdlStaticCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	VerifyGeneratedLinFile(t, linBin, tmpDir + "/sdl3_static.lin", sdlStaticOut)
+}
