@@ -192,3 +192,25 @@ fun TestClangAstJsonCodegenBothModes(t: ^testing.Test) {
 	t.Assert(dynCode.Contains("LIN_DEMO_LIB"))
 	t.Assert(dynCode.Contains("pub fun DemoCreate(self, name: ?*U8, cb: DemoCallback) -> ?*DemoCtx"))
 }
+
+@Test
+fun TestClangJsonUnicodeEscapesAndBitfields(t: ^testing.Test) {
+	let json = "{\"kind\":\"TranslationUnitDecl\",\"inner\":[{\"kind\":\"FunctionDecl\",\"name\":\"fn_\\u4E2D\\u6587\\uD83D\\uDE00\",\"type\":{\"qualType\":\"void (void)\"}},{\"kind\":\"RecordDecl\",\"tagUsed\":\"struct\",\"name\":\"BitRec\",\"completeDefinition\":true,\"inner\":[{\"kind\":\"FieldDecl\",\"name\":\"a\",\"isBitfield\":true,\"type\":{\"qualType\":\"unsigned int\"}},{\"kind\":\"FieldDecl\",\"name\":\"b\",\"type\":{\"qualType\":\"int\"}}]}]}"
+	let ir = match ParseClangAstJson(json) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ParseClangAstJson failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(ir.funcs.Len(), 1)
+	t.Equal(ir.funcs[0].name, "fn_中文😀")
+	t.Equal(ir.records.Len(), 1)
+	t.Assert(ir.records[0].isOpaque, "bitfield record from Clang JSON must be opaque")
+
+	let ldJson = "{\"kind\":\"TranslationUnitDecl\",\"inner\":[{\"kind\":\"RecordDecl\",\"tagUsed\":\"struct\",\"name\":\"LdRec\",\"completeDefinition\":true,\"inner\":[{\"kind\":\"FieldDecl\",\"name\":\"v\",\"type\":{\"qualType\":\"long double\"}}]}]}"
+	match GenerateFromClangJson(ldJson, BindgenConfig.Default()) {
+		.Ok(_) => t.Error("expected unsupported long double error from Clang JSON")
+		.Err(e) => t.Assert(e.message.Contains("long double"))
+	}
+}

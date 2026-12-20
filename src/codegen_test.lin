@@ -60,7 +60,6 @@ fun TestPrefixFilteringAndRenaming(t: ^testing.Test) {
 	cfg.rename = .Pascal
 
 	let code = match GenerateFromHeader(REALISTIC_HEADER, cfg) {
-
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -110,8 +109,15 @@ fun TestCliArgsParsing(t: ^testing.Test) {
 fun FindLinBinary() -> ?String {
 	let home = os.Env("LIN_HOME")
 	if home.Len() > 0 {
-		let cand = if os.HostOS() == "windows" { home + "\\bin\\lin.exe" } else { home + "/bin/lin" }
-		if fs.Exists(cand) { return .Some(cand) }
+		if os.HostOS() == "windows" {
+			for cand in [home + "\\bin\\lin.exe", home + "\\.lin\\bin\\lin.exe"] {
+				if fs.Exists(cand) { return .Some(cand) }
+			}
+		} else {
+			for cand in [home + "/bin/lin", home + "/.lin/bin/lin"] {
+				if fs.Exists(cand) { return .Some(cand) }
+			}
+		}
 	}
 	if os.HostOS() == "windows" && fs.Exists("D:\\Projects\\lin\\.lin\\bin\\lin.exe") {
 		return .Some("D:\\Projects\\lin\\.lin\\bin\\lin.exe")
@@ -358,6 +364,8 @@ fun TestUnsigned64DefinesAndOsRoutedExtraLibs(t: ^testing.Test) {
 		#define ZSTD_CONTENTSIZE_UNKNOWN (0ULL - 1)
 		#define ZSTD_CONTENTSIZE_ERROR   (0ULL - 2)
 		#define ZSTD_FLAG_64             (1ULL << 40)
+		#define ZSTD_HUGE_DEC 18446744073709551615
+		#define ZSTD_HUGE_HEX 0xFFFFFFFFFFFFFFFF
 		unsigned long long ZSTD_getFrameContentSize(const void *src, size_t srcSize);
 		"""
 	var cfg = BindgenConfig.Default()
@@ -369,7 +377,6 @@ fun TestUnsigned64DefinesAndOsRoutedExtraLibs(t: ^testing.Test) {
 	cfg.rename = .Pascal
 
 	let out = match GenerateFromHeader(hdr, cfg) {
-
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -380,6 +387,8 @@ fun TestUnsigned64DefinesAndOsRoutedExtraLibs(t: ^testing.Test) {
 	t.Assert(out.Contains("pub const CONTENTSIZE_UNKNOWN: U64 = 0xFFFFFFFFFFFFFFFF"))
 	t.Assert(out.Contains("pub const CONTENTSIZE_ERROR: U64 = 0xFFFFFFFFFFFFFFFE"))
 	t.Assert(out.Contains("pub const FLAG_64: U64 = 1099511627776"))
+	t.Assert(out.Contains("pub const HUGE_DEC: U64 = 0xFFFFFFFFFFFFFFFF"))
+	t.Assert(out.Contains("pub const HUGE_HEX: U64 = 0xFFFFFFFFFFFFFFFF"))
 
 	// Verify per-OS routing of --libs candidates
 	let winIdx = out.IndexOf("if osName == \"windows\"")
@@ -414,7 +423,7 @@ fun TestMultiHeaderIncludesAndZeroFuncFmt(t: ^testing.Test) {
 	let tmpDir = ".lin/tmp/bindgen_multi_hdr"
 	_ = fs.EnsureDir(tmpDir + "/sub")
 	_ = fs.WriteText(tmpDir + "/sub/types.h", "typedef unsigned int MyUint;\n")
-	_ = fs.WriteText(tmpDir + "/sub/a.h", "#include \"sub/types.h\"\nAL_API void AL_APIENTRY fn_a(MyUint x) AL_API_NOEXCEPT;\n")
+	_ = fs.WriteText(tmpDir + "/sub/a.h", "#include \"types.h\"\nAL_API void AL_APIENTRY fn_a(MyUint x) AL_API_NOEXCEPT;\n")
 	_ = fs.WriteText(tmpDir + "/sub/b.h", "#include \"./types.h\"\nALC_API MyUint ALC_APIENTRY fn_b(void) ALC_API_NOEXCEPT;\n")
 	_ = fs.WriteText(tmpDir + "/umbrella.h", "#include \"sub/a.h\"\n#include \"sub/b.h\"\n")
 
@@ -467,5 +476,159 @@ fun TestMultiHeaderIncludesAndZeroFuncFmt(t: ^testing.Test) {
 	if let .Some(linBin) = FindLinBinary() {
 		VerifyGeneratedLinFile(t, linBin, tmpDir + "/umbrella_dynamic.lin", outUmbrella)
 		VerifyGeneratedLinFile(t, linBin, tmpDir + "/zero_func_dynamic.lin", zeroOut)
+	}
+}
+
+@Test
+fun TestCollidingRenamesVariadicLoaderMixedAndMissingInclude(t: ^testing.Test) {
+	let tmpDir = ".lin/tmp/bindgen_regress"
+	_ = fs.EnsureDir(tmpDir)
+
+	// 1. Colliding renamed types/functions/constants are disambiguated, not silently skipped.
+	let collideHdr = """
+		#define A_FOO 1
+		#define FOO 2
+		struct foo_bar { int x; };
+		struct FooBar { float y; };
+		int foo_bar(void);
+		int FooBar(void);
+		"""
+	var cfg = BindgenConfig.Default()
+	cfg.mode = .Static
+	cfg.stripPrefixes = ["A_"]
+	let collideOut = match GenerateFromHeader(collideHdr, cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(collideOut.Contains("pub struct FooBar {"))
+	t.Assert(collideOut.Contains("pub struct FooBar_2 {"))
+	t.Assert(collideOut.Contains("pub const FOO: I32 = 1"))
+	t.Assert(collideOut.Contains("pub const FOO_2: I32 = 2"))
+	t.Assert(collideOut.Contains("@Extern(\"foo_bar\""))
+	t.Assert(collideOut.Contains("@Extern(\"FooBar\""))
+
+	var dynCollideCfg = BindgenConfig.Default()
+	dynCollideCfg.mode = .Dynamic
+	dynCollideCfg.libName = "demo"
+	dynCollideCfg.stripPrefixes = ["A_"]
+	let dynCollideOut = match GenerateFromHeader(collideHdr, dynCollideCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(dynCollideOut.Contains("pub struct FooBar {"))
+	t.Assert(dynCollideOut.Contains("pub struct FooBar_2 {"))
+	t.Assert(dynCollideOut.Contains("pub const FOO: I32 = 1"))
+	t.Assert(dynCollideOut.Contains("pub const FOO_2: I32 = 2"))
+	t.Assert(dynCollideOut.Contains("pub fun FooBar(self)"))
+	t.Assert(dynCollideOut.Contains("pub fun FooBar_2(self)"))
+
+	// 2. Dynamic mode documents variadic omissions and closes replaced library handles.
+	let variadicHdr = """
+		int normal_fn(int x);
+		int variadic_fn(const char *fmt, ...);
+		"""
+	var dynCfg = BindgenConfig.Default()
+	dynCfg.mode = .Dynamic
+	dynCfg.libName = "demo"
+	let dynOut = match GenerateFromHeader(variadicHdr, dynCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(dynOut.Contains("pub fun NormalFn(self, x: I32)"))
+	t.Assert(dynOut.Contains("variadic C functions omitted"))
+	t.Assert(dynOut.Contains("variadic_fn"))
+	t.Assert(dynOut.Contains("DynClose(old.handle)"))
+
+	// 3. Missing local include must be a hard error, not silently dropped.
+	_ = fs.WriteText(tmpDir + "/missing_inc.h", "#include \"definitely_missing_xyz_header.h\"\nint f(void);\n")
+	match GenerateFromFile(tmpDir + "/missing_inc.h", cfg) {
+		.Ok(_) => t.Error("expected missing local include error")
+		.Err(e) => t.Assert(e.message.Contains("not found"))
+	}
+
+	// 4. Mixed .h + .json inputs are both parsed and merged.
+	let mixH = tmpDir + "/mix.h"
+	let mixJ = tmpDir + "/mix.json"
+	_ = fs.WriteText(mixH, "int mix_h_fn(int x);\n")
+	let mixJson = "{\"kind\":\"TranslationUnitDecl\",\"inner\":[{\"kind\":\"FunctionDecl\",\"name\":\"mix_json_fn\",\"type\":{\"qualType\":\"void (void)\"}}]}"
+	_ = fs.WriteText(mixJ, mixJson)
+	let mixOut = match GenerateFromFiles([mixH, mixJ], cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(mixOut.Contains("@Extern(\"mix_h_fn\""))
+	t.Assert(mixOut.Contains("@Extern(\"mix_json_fn\""))
+
+	// 5. CLI help/version matches package version 0.1.2.
+	t.Assert(CliHelpText().Contains("bindgen 0.1.2"))
+
+	if let .Some(linBin) = FindLinBinary() {
+		VerifyGeneratedLinFile(t, linBin, tmpDir + "/collide_static.lin", collideOut)
+		VerifyGeneratedLinFile(t, linBin, tmpDir + "/collide_dynamic.lin", dynCollideOut)
+		VerifyGeneratedLinFile(t, linBin, tmpDir + "/variadic_dynamic.lin", dynOut)
+	}
+}
+
+@Test
+fun TestAnonymousUnionAndBitfieldCodegen(t: ^testing.Test) {
+	let hdr = """
+		typedef struct VecHolder {
+			int tag;
+			union {
+				int i;
+				float f;
+				double d;
+			};
+			int tail;
+		} VecHolder;
+		typedef struct PackedBits {
+			unsigned a : 3;
+			unsigned b : 5;
+		} PackedBits;
+		"""
+	var cfg = BindgenConfig.Default()
+	cfg.mode = .Static
+	let out = match GenerateFromHeader(hdr, cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(out.Contains("@Union"))
+	t.Assert(out.Contains("pub tag: I32"))
+	t.Assert(out.Contains("pub tail: I32"))
+	t.Assert(out.Contains("pub type PackedBits = ffi.CVoid"))
+
+	// Filtering out the parent must not drop the synthetic anonymous union referenced by it.
+	var filteredCfg = BindgenConfig.Default()
+	filteredCfg.mode = .Static
+	filteredCfg.allowPrefixes = ["VecHolder"]
+	let filteredOut = match GenerateFromHeader(hdr, filteredCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(filteredOut.Contains("@Union"))
+	t.Assert(!filteredOut.Contains("PackedBits"))
+
+	if let .Some(linBin) = FindLinBinary() {
+		let tmpDir = ".lin/tmp/bindgen_regress"
+		_ = fs.EnsureDir(tmpDir)
+		VerifyGeneratedLinFile(t, linBin, tmpDir + "/anon_union_static.lin", out)
 	}
 }

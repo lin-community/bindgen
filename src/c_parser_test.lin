@@ -39,7 +39,6 @@ fun TestCParserDefinesAndExpressions(t: ^testing.Test) {
 		"""
 
 	let ir = match ParseCHeader(hdr) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail("ParseCHeader failed: " + e.ToString())
@@ -123,7 +122,6 @@ fun TestCParserEnumsStructsUnionsOpaquesAndFuncPtrs(t: ^testing.Test) {
 		"""
 
 	let ir = match ParseCHeader(hdr) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail("ParseCHeader failed: " + e.ToString())
@@ -215,7 +213,6 @@ fun TestCParserExportCallingConvNoexceptAndStaticConst(t: ^testing.Test) {
 		"""
 
 	let ir = match ParseCHeader(hdr) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail("ParseCHeader failed: " + e.ToString())
@@ -350,7 +347,6 @@ fun TestCParserFuncMacrosVariadicPasteAndConditionals(t: ^testing.Test) {
 		"""
 
 	let ir = match ParseCHeader(hdr) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail("ParseCHeader failed: " + e.ToString())
@@ -398,4 +394,147 @@ fun TestCParserFuncMacrosVariadicPasteAndConditionals(t: ^testing.Test) {
 	let editor = ir.records[editorIdx]
 	t.Equal(editor.fields.Len(), 1)
 	t.Equal(editor.fields[0].name, "CreateModel")
+}
+
+@Test
+fun TestCIntLiteralOverflowAndCEscapes(t: ^testing.Test) {
+	t.Assert(ParseCIntLiteral("18446744073709551615") == .Some(-1))
+	t.Assert(ParseCIntLiteral("18446744073709551616") == .None)
+	t.Assert(ParseCIntLiteral("0xFFFFFFFFFFFFFFFF") == .Some(-1))
+	t.Assert(ParseCIntLiteral("0x10000000000000000") == .None)
+	t.Assert(ParseCIntLiteral("0xFFFFFFFFFFFFFFFFULL") == .Some(-1))
+	t.Assert(ParseCIntLiteral("01777777777777777777777") == .Some(-1))
+	t.Assert(ParseCIntLiteral("02000000000000000000000") == .None)
+	t.Assert(ParseCIntLiteral("0b1111111111111111111111111111111111111111111111111111111111111111") == .Some(-1))
+	t.Assert(ParseCIntLiteral("0b11111111111111111111111111111111111111111111111111111111111111111") == .None)
+	t.Assert(ParseCIntLiteral("42UL") == .Some(42))
+	t.Assert(ParseCIntLiteral("notanumber") == .None)
+
+	let hdr = """
+		#define CH_FF '\\xFF'
+		#define CH_A '\\a'
+		#define CH_OCT '\\101'
+		#define STR_FF "\\xFF\\x41\\n"
+		"""
+	let ir = match ParseCHeader(hdr) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ParseCHeader failed: " + e.ToString())
+			return
+		}
+	}
+	let vals: Map[String, I64] = [:]
+	let strs: Map[String, String] = [:]
+	for c in ir.consts {
+		match c.value {
+			.Int(v) => vals.Set(c.name, v)
+			.Str(sv) => strs.Set(c.name, sv)
+		}
+	}
+	t.Equal(vals.Get("CH_FF") ?? -1, 255)
+	t.Equal(vals.Get("CH_A") ?? -1, 7)
+	t.Equal(vals.Get("CH_OCT") ?? -1, 65)
+	let strFF = strs.Get("STR_FF") ?? ""
+	t.Equal(strFF.Len(), 3)
+	t.Equal(strFF.ByteAt(0) as I64, 255)
+	t.Equal(strFF.ByteAt(1) as I64, 65)
+	t.Equal(strFF.ByteAt(2) as I64, 10)
+}
+
+@Test
+fun TestLongDoubleBitfieldsAndAnonymousUnionLayout(t: ^testing.Test) {
+	let hdr = """
+		struct LongDoubleHolder { long double v; };
+		typedef struct Bits {
+			unsigned a : 3;
+			unsigned b : 5;
+			int c;
+		} Bits;
+		typedef struct AnonLayout {
+			int tag;
+			union {
+				int i;
+				float f;
+			};
+			int tail;
+		} AnonLayout;
+		typedef struct OuterInlineBits {
+			struct { unsigned f : 1; } inner;
+		} OuterInlineBits;
+		typedef struct OuterAnonBitUnion {
+			union { unsigned a : 1; int b; };
+			int z;
+		} OuterAnonBitUnion;
+		typedef struct ContainsBits {
+			int x;
+			Bits nested;
+			int y;
+		} ContainsBits;
+		"""
+	let ir = match ParseCHeader(hdr) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ParseCHeader failed: " + e.ToString())
+			return
+		}
+	}
+	var foundLD = false
+	var foundBits = false
+	var foundAnon = false
+	var foundAnonUnion = false
+	var foundOuterInlineBits = false
+	var foundOuterAnonBitUnion = false
+	var foundContainsBits = false
+	for rec in ir.records {
+		if rec.name == "LongDoubleHolder" {
+			foundLD = true
+			t.Equal(rec.fields.Len(), 1)
+			match *rec.fields[0].ty {
+				.LongDouble => {}
+				_ => t.Fail("long double should map to CType.LongDouble")
+			}
+		}
+		if rec.name == "Bits" {
+			foundBits = true
+			t.Assert(rec.isOpaque, "bitfield struct must be opaque to avoid wrong @ReprC layout")
+		}
+		if rec.name == "AnonLayout" {
+			foundAnon = true
+			t.Equal(rec.fields.Len(), 3)
+			t.Equal(rec.fields[0].name, "tag")
+			t.Equal(rec.fields[2].name, "tail")
+			match *rec.fields[1].ty {
+				.Named(n) => {
+					t.Assert(n.StartsWith("__anon_"), "anonymous union field must point at synthetic record")
+				}
+				_ => t.Fail("anonymous union field must be synthetic named record")
+			}
+		}
+		if rec.name == "OuterInlineBits" {
+			foundOuterInlineBits = true
+			t.Assert(rec.isOpaque, "enclosing record of bitfield nested struct must be opaque")
+		}
+		if rec.name == "OuterAnonBitUnion" {
+			foundOuterAnonBitUnion = true
+			t.Assert(rec.isOpaque, "enclosing record of bitfield anonymous union must be opaque")
+		}
+		if rec.name == "ContainsBits" {
+			foundContainsBits = true
+			t.Assert(rec.isOpaque, "record embedding an opaque bitfield struct by value must be opaque")
+		}
+		if rec.name.StartsWith("__anon_") && rec.isUnion && rec.fields.Len() == 2 && rec.fields[0].name == "i" {
+			foundAnonUnion = true
+			t.Equal(rec.fields[0].name, "i")
+			t.Equal(rec.fields[1].name, "f")
+		}
+	}
+	t.Assert(foundLD && foundBits && foundAnon && foundAnonUnion && foundOuterInlineBits && foundOuterAnonBitUnion && foundContainsBits)
+
+	// long double must be rejected by the high-level API instead of silently becoming F64.
+	var cfg = BindgenConfig.Default()
+	let res = GenerateFromHeader(hdr, cfg)
+	match res {
+		.Ok(_) => t.Error("expected unsupported long double error")
+		.Err(e) => t.Assert(e.message.Contains("long double"))
+	}
 }
