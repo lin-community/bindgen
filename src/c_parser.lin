@@ -617,6 +617,25 @@ pub fun EvalCConstExpr(expr: String, consts: Map[String, I64]) -> ?I64 {
 
 // --- Preprocessor ---
 
+struct FuncMacro {
+	params: List[String]
+	isVariadic: Bool
+	body: String
+}
+
+struct CondFrame {
+	parentActive: Bool
+	branchTaken: Bool
+	curActive: Bool
+}
+
+struct MacroTok {
+	isWS: Bool
+	isIdent: Bool
+	isPaste: Bool
+	text: String
+}
+
 struct PreprocResult {
 	cleanCode: String
 	consts: List[CConst]
@@ -635,67 +654,746 @@ fun IsNoiseMacroExpansion(valRaw: String) -> Bool {
 	false
 }
 
+fun IsCondActive(stack: List[CondFrame]) -> Bool {
+	if stack.Len() == 0 { return true }
+	stack[stack.Len() - 1].curActive
+}
+
+// --- Preprocessor #if Expression Evaluator ---
+
+struct PreprocCondParser {
+	src: String
+	pos: I64
+	definedMacros: Map[String, Bool]
+	constMap: Map[String, I64]
+}
+
+def PreprocCondParser {
+	fun SkipWS(var self) {
+		for self.pos < self.src.Len() {
+			let b = self.src.ByteAt(self.pos)
+			if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+				self.pos += 1
+			} else {
+				break
+			}
+		}
+	}
+
+	fun Match1(var self, a: U8) -> Bool {
+		self.SkipWS()
+		if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == a {
+			self.pos += 1
+			return true
+		}
+		false
+	}
+
+	fun Match2(var self, a: U8, b: U8) -> Bool {
+		self.SkipWS()
+		if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos) == a && self.src.ByteAt(self.pos + 1) == b {
+			self.pos += 2
+			return true
+		}
+		false
+	}
+
+	fun ParseLogOr(var self) -> I64 {
+		var lhs = self.ParseLogAnd()
+		for self.Match2(b'|', b'|') {
+			let rhs = self.ParseLogAnd()
+			lhs = if lhs != 0 || rhs != 0 { 1 } else { 0 }
+		}
+		lhs
+	}
+
+	fun ParseLogAnd(var self) -> I64 {
+		var lhs = self.ParseBitOr()
+		for self.Match2(b'&', b'&') {
+			let rhs = self.ParseBitOr()
+			lhs = if lhs != 0 && rhs != 0 { 1 } else { 0 }
+		}
+		lhs
+	}
+
+	fun ParseBitOr(var self) -> I64 {
+		var lhs = self.ParseBitXor()
+		for true {
+			self.SkipWS()
+			if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'|' {
+				if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'|' {
+					break
+				}
+				self.pos += 1
+				lhs = lhs | self.ParseBitXor()
+			} else {
+				break
+			}
+		}
+		lhs
+	}
+
+	fun ParseBitXor(var self) -> I64 {
+		var lhs = self.ParseBitAnd()
+		for self.Match1(b'^') {
+			lhs = lhs ^ self.ParseBitAnd()
+		}
+		lhs
+	}
+
+	fun ParseBitAnd(var self) -> I64 {
+		var lhs = self.ParseEquality()
+		for true {
+			self.SkipWS()
+			if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'&' {
+				if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'&' {
+					break
+				}
+				self.pos += 1
+				lhs = lhs & self.ParseEquality()
+			} else {
+				break
+			}
+		}
+		lhs
+	}
+
+	fun ParseEquality(var self) -> I64 {
+		var lhs = self.ParseRelational()
+		for true {
+			if self.Match2(b'=', b'=') {
+				let rhs = self.ParseRelational()
+				lhs = if lhs == rhs { 1 } else { 0 }
+			} else if self.Match2(b'!', b'=') {
+				let rhs = self.ParseRelational()
+				lhs = if lhs != rhs { 1 } else { 0 }
+			} else {
+				break
+			}
+		}
+		lhs
+	}
+
+	fun ParseRelational(var self) -> I64 {
+		var lhs = self.ParseShift()
+		for true {
+			if self.Match2(b'<', b'=') {
+				let rhs = self.ParseShift()
+				lhs = if lhs <= rhs { 1 } else { 0 }
+			} else if self.Match2(b'>', b'=') {
+				let rhs = self.ParseShift()
+				lhs = if lhs >= rhs { 1 } else { 0 }
+			} else {
+				self.SkipWS()
+				if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'<' {
+					if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'<' {
+						break
+					}
+					self.pos += 1
+					let rhs = self.ParseShift()
+					lhs = if lhs < rhs { 1 } else { 0 }
+				} else if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'>' {
+					if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'>' {
+						break
+					}
+					self.pos += 1
+					let rhs = self.ParseShift()
+					lhs = if lhs > rhs { 1 } else { 0 }
+				} else {
+					break
+				}
+			}
+		}
+		lhs
+	}
+
+	fun ParseShift(var self) -> I64 {
+		var lhs = self.ParseAdd()
+		for true {
+			if self.Match2(b'<', b'<') {
+				let rhs = self.ParseAdd()
+				lhs = (lhs as U64 << (rhs & 63) as U64) as I64
+			} else if self.Match2(b'>', b'>') {
+				let rhs = self.ParseAdd()
+				lhs = lhs >> (rhs & 63)
+			} else {
+				break
+			}
+		}
+		lhs
+	}
+
+	fun ParseAdd(var self) -> I64 {
+		var lhs = self.ParseMul()
+		for true {
+			if self.Match1(b'+') {
+				lhs = lhs + self.ParseMul()
+			} else if self.Match1(b'-') {
+				lhs = lhs - self.ParseMul()
+			} else {
+				break
+			}
+		}
+		lhs
+	}
+
+	fun ParseMul(var self) -> I64 {
+		var lhs = self.ParseUnary()
+		for true {
+			if self.Match1(b'*') {
+				lhs = lhs * self.ParseUnary()
+			} else if self.Match1(b'/') {
+				let rhs = self.ParseUnary()
+				lhs = if rhs != 0 { lhs / rhs } else { 0 }
+			} else if self.Match1(b'%') {
+				let rhs = self.ParseUnary()
+				lhs = if rhs != 0 { lhs % rhs } else { 0 }
+			} else {
+				break
+			}
+		}
+		lhs
+	}
+
+	fun ParseUnary(var self) -> I64 {
+		self.SkipWS()
+		if self.Match1(b'!') {
+			let v = self.ParseUnary()
+			return if v == 0 { 1 } else { 0 }
+		}
+		if self.Match1(b'~') { return ~self.ParseUnary() }
+		if self.Match1(b'+') { return self.ParseUnary() }
+		if self.Match1(b'-') { return 0 - self.ParseUnary() }
+		self.ParsePrimary()
+	}
+
+	fun SkipParenGroup(var self) {
+		if !self.Match1(b'(') { return }
+		var depth: I64 = 1
+		for self.pos < self.src.Len() && depth > 0 {
+			let c = self.src.ByteAt(self.pos)
+			self.pos += 1
+			if c == b'(' {
+				depth += 1
+			} else if c == b')' {
+				depth -= 1
+			}
+		}
+	}
+
+	fun ParsePrimary(var self) -> I64 {
+		self.SkipWS()
+		if self.Match1(b'(') {
+			let v = self.ParseLogOr()
+			_ = self.Match1(b')')
+			return v
+		}
+		if self.pos >= self.src.Len() { return 0 }
+		let b = self.src.ByteAt(self.pos)
+		if IsDigit(b) {
+			let start = self.pos
+			for self.pos < self.src.Len() && (IsIdentCont(self.src.ByteAt(self.pos)) || self.src.ByteAt(self.pos) == b'\'') {
+				self.pos += 1
+			}
+			return ParseCIntLiteral(self.src.Slice(start, self.pos)) ?? 0
+		}
+		if IsIdentStart(b) {
+			let start = self.pos
+			for self.pos < self.src.Len() && IsIdentCont(self.src.ByteAt(self.pos)) {
+				self.pos += 1
+			}
+			let name = self.src.Slice(start, self.pos)
+			if name == "defined" {
+				self.SkipWS()
+				let hasParen = self.Match1(b'(')
+				self.SkipWS()
+				let mStart = self.pos
+				for self.pos < self.src.Len() && IsIdentCont(self.src.ByteAt(self.pos)) {
+					self.pos += 1
+				}
+				let mName = self.src.Slice(mStart, self.pos)
+				if hasParen {
+					_ = self.Match1(b')')
+				}
+				return if self.definedMacros.Get(mName) ?? false { 1 } else { 0 }
+			}
+			self.SkipWS()
+			// Unknown function-like macro call in #if (e.g. `__has_feature(x)`): treat as 0.
+			if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'(' {
+				self.SkipParenGroup()
+				return 0
+			}
+			if let .Some(v) = self.constMap.Get(name) {
+				return v
+			}
+			return 0
+		}
+		0
+	}
+}
+
+fun EvalPreprocCond(cond: String, definedMacros: Map[String, Bool], constMap: Map[String, I64]) -> Bool {
+	var p = PreprocCondParser{
+		src: cond
+		pos: 0
+		definedMacros: definedMacros
+		constMap: constMap
+	}
+	p.ParseLogOr() != 0
+}
+
+// --- Macro Expansion Engine ---
+
+fun TokenizeMacroBody(body: String) -> List[MacroTok] {
+	let toks: List[MacroTok] = []
+	let n = body.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = body.ByteAt(i)
+		if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+			let start = i
+			for i < n {
+				let c = body.ByteAt(i)
+				if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
+					i += 1
+				} else {
+					break
+				}
+			}
+			toks.Push(MacroTok{
+				isWS: true
+				isIdent: false
+				isPaste: false
+				text: body.Slice(start, i)
+			})
+			continue
+		}
+		if b == b'"' || b == b'\'' {
+			let quote = b
+			let start = i
+			i += 1
+			for i < n {
+				let c = body.ByteAt(i)
+				if c == b'\\' && i + 1 < n {
+					i += 2
+				} else if c == quote {
+					i += 1
+					break
+				} else {
+					i += 1
+				}
+			}
+			toks.Push(MacroTok{
+				isWS: false
+				isIdent: false
+				isPaste: false
+				text: body.Slice(start, i)
+			})
+			continue
+		}
+		if b == b'#' && i + 1 < n && body.ByteAt(i + 1) == b'#' {
+			toks.Push(MacroTok{
+				isWS: false
+				isIdent: false
+				isPaste: true
+				text: "##"
+			})
+			i += 2
+			continue
+		}
+		if IsIdentStart(b) {
+			let start = i
+			for i < n && IsIdentCont(body.ByteAt(i)) {
+				i += 1
+			}
+			toks.Push(MacroTok{
+				isWS: false
+				isIdent: true
+				isPaste: false
+				text: body.Slice(start, i)
+			})
+			continue
+		}
+		toks.Push(MacroTok{
+			isWS: false
+			isIdent: false
+			isPaste: false
+			text: body.Slice(i, i + 1)
+		})
+		i += 1
+	}
+	toks
+}
+
+fun ResolveMacroParam(tok: MacroTok, argMap: Map[String, String], isVariadic: Bool, vaArgs: String) -> String {
+	if tok.isIdent {
+		if isVariadic && tok.text == "__VA_ARGS__" { return vaArgs }
+		if let .Some(v) = argMap.Get(tok.text) {
+			return v
+		}
+	}
+	tok.text
+}
+
+fun NextNonWSMacroTok(toks: List[MacroTok], start: I64) -> I64 {
+	var j = start
+	for j < toks.Len() && toks[j].isWS {
+		j += 1
+	}
+	j
+}
+
+fun SubstituteMacroBody(fm: FuncMacro, args: List[String]) -> String {
+	let argMap: Map[String, String] = [:]
+	var pi: I64 = 0
+	for pi < fm.params.Len() {
+		let val = if pi < args.Len() { args[pi] } else { "" }
+		argMap.Set(fm.params[pi], val)
+		pi += 1
+	}
+	var vaArgs = ""
+	if fm.isVariadic && args.Len() > fm.params.Len() {
+		let vsb = StringBuilder.New()
+		var vi = fm.params.Len()
+		for vi < args.Len() {
+			if vi > fm.params.Len() {
+				vsb.Append(", ")
+			}
+			vsb.Append(args[vi])
+			vi += 1
+		}
+		vaArgs = vsb.Build()
+	}
+
+	let toks = TokenizeMacroBody(fm.body)
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < toks.Len() {
+		let cur = toks[i]
+		if cur.isWS {
+			sb.Append(cur.text)
+			i += 1
+			continue
+		}
+		// GNU variadic comma elision: `, ## __VA_ARGS__`
+		if !cur.isIdent && !cur.isPaste && cur.text == "," && fm.isVariadic {
+			let n1 = NextNonWSMacroTok(toks, i + 1)
+			if n1 < toks.Len() && toks[n1].isPaste {
+				let n2 = NextNonWSMacroTok(toks, n1 + 1)
+				if n2 < toks.Len() && toks[n2].isIdent && toks[n2].text == "__VA_ARGS__" {
+					if vaArgs.Len() > 0 {
+						sb.Append(", ")
+						sb.Append(vaArgs)
+					}
+					i = n2 + 1
+					continue
+				}
+			}
+		}
+		// Stringification: `#PARAM`
+		if !cur.isIdent && !cur.isPaste && cur.text == "#" {
+			let n1 = NextNonWSMacroTok(toks, i + 1)
+			if n1 < toks.Len() && toks[n1].isIdent {
+				let isKnown = fm.isVariadic && toks[n1].text == "__VA_ARGS__" || argMap.Has(toks[n1].text)
+				if isKnown {
+					let raw = ResolveMacroParam(toks[n1], argMap, fm.isVariadic, vaArgs)
+					sb.Append("\"")
+					var k: I64 = 0
+					for k < raw.Len() {
+						let c = raw.ByteAt(k)
+						if c == b'"' || c == b'\\' {
+							sb.AppendByte(b'\\')
+						}
+						sb.AppendByte(c)
+						k += 1
+					}
+					sb.Append("\"")
+					i = n1 + 1
+					continue
+				}
+			}
+		}
+		// Token pasting: `A ## B [## C ...]`
+		let nextIdx = NextNonWSMacroTok(toks, i + 1)
+		if nextIdx < toks.Len() && toks[nextIdx].isPaste {
+			let pasted = StringBuilder.New()
+			pasted.Append(ResolveMacroParam(cur, argMap, fm.isVariadic, vaArgs))
+			var cursor = nextIdx
+			for cursor < toks.Len() && toks[cursor].isPaste {
+				let rhsIdx = NextNonWSMacroTok(toks, cursor + 1)
+				if rhsIdx >= toks.Len() {
+					cursor += 1
+					break
+				}
+				pasted.Append(ResolveMacroParam(toks[rhsIdx], argMap, fm.isVariadic, vaArgs))
+				cursor = NextNonWSMacroTok(toks, rhsIdx + 1)
+				i = rhsIdx
+			}
+			sb.Append(pasted.Build())
+			i += 1
+			continue
+		}
+		if cur.isPaste {
+			i += 1
+			continue
+		}
+		sb.Append(ResolveMacroParam(cur, argMap, fm.isVariadic, vaArgs))
+		i += 1
+	}
+	sb.Build()
+}
+
+struct MacroCallArgsResult {
+	args: List[String]
+	endPos: I64
+	ok: Bool
+}
+
+fun ParseMacroCallArgs(src: String, openParenPos: I64) -> MacroCallArgsResult {
+	let args: List[String] = []
+	let n = src.Len()
+	var i = openParenPos + 1
+	var depth: I64 = 1
+	var argStart = i
+	for i < n && depth > 0 {
+		let b = src.ByteAt(i)
+		if b == b'"' || b == b'\'' {
+			let quote = b
+			i += 1
+			for i < n {
+				let c = src.ByteAt(i)
+				if c == b'\\' && i + 1 < n {
+					i += 2
+				} else if c == quote {
+					i += 1
+					break
+				} else {
+					i += 1
+				}
+			}
+			continue
+		}
+		if b == b'(' {
+			depth += 1
+			i += 1
+			continue
+		}
+		if b == b')' {
+			depth -= 1
+			if depth == 0 {
+				let piece = src.Slice(argStart, i).Trim()
+				if args.Len() > 0 || piece.Len() > 0 {
+					args.Push(piece)
+				}
+				return MacroCallArgsResult{ args: args; endPos: i + 1; ok: true }
+			}
+			i += 1
+			continue
+		}
+		if b == b',' && depth == 1 {
+			args.Push(src.Slice(argStart, i).Trim())
+			i += 1
+			argStart = i
+			continue
+		}
+		i += 1
+	}
+	MacroCallArgsResult{ args: args; endPos: openParenPos; ok: false }
+}
+
+fun ExpandMacrosRec(src: String, objMacros: Map[String, ?String], funcMacros: Map[String, ?FuncMacro], expanding: Map[String, Bool], depth: I64) -> String {
+	if depth >= 16 || src.Len() == 0 { return src }
+	let sb = StringBuilder.New()
+	let n = src.Len()
+	var i: I64 = 0
+	var changed = false
+	for i < n {
+		let b = src.ByteAt(i)
+		if b == b'"' || b == b'\'' {
+			let quote = b
+			sb.AppendByte(b)
+			i += 1
+			for i < n {
+				let c = src.ByteAt(i)
+				sb.AppendByte(c)
+				i += 1
+				if c == b'\\' && i < n {
+					sb.AppendByte(src.ByteAt(i))
+					i += 1
+				} else if c == quote {
+					break
+				}
+			}
+			continue
+		}
+		if IsIdentStart(b) {
+			let start = i
+			for i < n && IsIdentCont(src.ByteAt(i)) {
+				i += 1
+			}
+			let ident = src.Slice(start, i)
+			if expanding.Get(ident) ?? false {
+				sb.Append(ident)
+				continue
+			}
+			if let .Some(fmOpt) = funcMacros.Get(ident) {
+				if let .Some(fm) = fmOpt {
+					// Look ahead past whitespace for `(`
+					var lp = i
+					for lp < n {
+						let wb = src.ByteAt(lp)
+						if wb == b' ' || wb == b'\t' || wb == b'\n' || wb == b'\r' {
+							lp += 1
+						} else {
+							break
+						}
+					}
+					if lp < n && src.ByteAt(lp) == b'(' {
+						let callRes = ParseMacroCallArgs(src, lp)
+						if callRes.ok {
+							changed = true
+							let substituted = SubstituteMacroBody(fm, callRes.args)
+							expanding.Set(ident, true)
+							let expanded = ExpandMacrosRec(substituted, objMacros, funcMacros, expanding, depth + 1)
+							expanding.Set(ident, false)
+							sb.Append(" ")
+							sb.Append(expanded)
+							sb.Append(" ")
+							i = callRes.endPos
+							continue
+						}
+					}
+				}
+			}
+			if let .Some(repOpt) = objMacros.Get(ident) {
+				if let .Some(rep) = repOpt {
+					changed = true
+					if rep.Len() > 0 {
+						expanding.Set(ident, true)
+						let expanded = ExpandMacrosRec(rep, objMacros, funcMacros, expanding, depth + 1)
+						expanding.Set(ident, false)
+						sb.Append(" ")
+						sb.Append(expanded)
+						sb.Append(" ")
+					} else {
+						sb.Append(" ")
+					}
+					continue
+				}
+			}
+			sb.Append(ident)
+			continue
+		}
+		sb.AppendByte(b)
+		i += 1
+	}
+	if !changed { return src }
+	sb.Build()
+}
+
 fun PreprocessHeader(rawSrc: String) -> PreprocResult {
 	let noComments = StripComments(rawSrc)
 	let joined = JoinLineContinuations(noComments)
 	let lines = joined.Split("\n")
 
 	let sb = StringBuilder.New()
+	var pendingChunk = StringBuilder.New()
+	var hasPending = false
 	let consts: List[CConst] = []
 	let constMap: Map[String, I64] = [:]
 	let noiseMacros: Map[String, Bool] = [:]
-	// Stack of booleans: true = currently skipping this conditional branch.
-	let skipStack: List[Bool] = []
+	let definedMacros: Map[String, Bool] = [:]
+	let objMacros: Map[String, ?String] = [:]
+	let funcMacros: Map[String, ?FuncMacro] = [:]
+	let expanding: Map[String, Bool] = [:]
+	let condStack: List[CondFrame] = []
 
 	for line in lines {
 		let trimmed = line.Trim()
 		if trimmed.StartsWith("#") {
+			if hasPending {
+				let expanded = ExpandMacrosRec(pendingChunk.Build(), objMacros, funcMacros, expanding, 0)
+				sb.Append(expanded)
+				pendingChunk = StringBuilder.New()
+				hasPending = false
+			}
 			let rest = trimmed.Slice(1, trimmed.Len()).TrimLeft()
 			if rest.StartsWith("ifdef ") || rest.StartsWith("ifdef\t") {
+				let parent = IsCondActive(condStack)
 				let sym = rest.Slice(5, rest.Len()).Trim()
-				let shouldSkip = sym == "__cplusplus"
-				skipStack.Push(shouldSkip)
+				let cond = parent && definedMacros.Get(sym) ?? false
+				condStack.Push(CondFrame{ parentActive: parent; branchTaken: cond; curActive: cond })
 				continue
 			}
 			if rest.StartsWith("ifndef ") || rest.StartsWith("ifndef\t") {
-				skipStack.Push(false)
+				let parent = IsCondActive(condStack)
+				let sym = rest.Slice(6, rest.Len()).Trim()
+				let cond = parent && !(definedMacros.Get(sym) ?? false)
+				condStack.Push(CondFrame{ parentActive: parent; branchTaken: cond; curActive: cond })
 				continue
 			}
 			if rest.StartsWith("if ") || rest.StartsWith("if\t") || rest.StartsWith("if(") {
-				let cond = rest.Slice(2, rest.Len()).Trim()
-				let shouldSkip = cond == "0" || cond.Contains("__cplusplus")
-				skipStack.Push(shouldSkip)
+				let parent = IsCondActive(condStack)
+				let condExpr = rest.Slice(2, rest.Len()).Trim()
+				let cond = parent && EvalPreprocCond(condExpr, definedMacros, constMap)
+				condStack.Push(CondFrame{ parentActive: parent; branchTaken: cond; curActive: cond })
 				continue
 			}
 			if rest == "else" || rest.StartsWith("else ") || rest.StartsWith("else\t") {
-				if skipStack.Len() > 0 {
-					let idx = skipStack.Len() - 1
-					skipStack[idx] = !skipStack[idx]
+				if condStack.Len() > 0 {
+					let idx = condStack.Len() - 1
+					let f = condStack[idx]
+					let nextActive = f.parentActive && !f.branchTaken
+					condStack[idx] = CondFrame{
+						parentActive: f.parentActive
+						branchTaken: true
+						curActive: nextActive
+					}
 				}
 				continue
 			}
 			if rest.StartsWith("elif ") || rest.StartsWith("elif\t") || rest.StartsWith("elif(") {
-				if skipStack.Len() > 0 {
-					let idx = skipStack.Len() - 1
-					skipStack[idx] = true
+				if condStack.Len() > 0 {
+					let idx = condStack.Len() - 1
+					let f = condStack[idx]
+					if !f.parentActive || f.branchTaken {
+						condStack[idx] = CondFrame{
+							parentActive: f.parentActive
+							branchTaken: f.branchTaken
+							curActive: false
+						}
+					} else {
+						let condExpr = rest.Slice(4, rest.Len()).Trim()
+						let ok = EvalPreprocCond(condExpr, definedMacros, constMap)
+						condStack[idx] = CondFrame{ parentActive: f.parentActive; branchTaken: ok; curActive: ok }
+					}
 				}
 				continue
 			}
 			if rest == "endif" || rest.StartsWith("endif ") || rest.StartsWith("endif\t") {
-				if skipStack.Len() > 0 {
-					_ = skipStack.Pop()
+				if condStack.Len() > 0 {
+					_ = condStack.Pop()
 				}
 				continue
 			}
 
-			var skipping = false
-			for s in skipStack {
-				if s {
-					skipping = true
-					break
+			if !IsCondActive(condStack) { continue }
+
+			if rest.StartsWith("undef ") || rest.StartsWith("undef\t") {
+				let sym = rest.Slice(5, rest.Len()).Trim()
+				var uEnd: I64 = 0
+				for uEnd < sym.Len() && IsIdentCont(sym.ByteAt(uEnd)) {
+					uEnd += 1
 				}
+				if uEnd > 0 {
+					let uName = sym.Slice(0, uEnd)
+					definedMacros.Set(uName, false)
+					noiseMacros.Set(uName, false)
+					objMacros.Set(uName, .None)
+					funcMacros.Set(uName, .None)
+				}
+				continue
 			}
-			if skipping { continue }
 
 			if rest.StartsWith("define ") || rest.StartsWith("define\t") {
 				let body = rest.Slice(6, rest.Len()).TrimLeft()
@@ -705,12 +1403,42 @@ fun PreprocessHeader(rawSrc: String) -> PreprocResult {
 				}
 				if i == 0 { continue }
 				let name = body.Slice(0, i)
-				// Function-like macro: `#define FOO(x) ...` (no whitespace before `(`)
-				if i < body.Len() && body.ByteAt(i) == b'(' { continue }
+				definedMacros.Set(name, true)
+				// Function-like macro: `#define FOO(x, ...) ...` (no whitespace before `(`)
+				if i < body.Len() && body.ByteAt(i) == b'(' {
+					var pIdx = i + 1
+					for pIdx < body.Len() && body.ByteAt(pIdx) != b')' {
+						pIdx += 1
+					}
+					if pIdx < body.Len() {
+						let rawParams = body.Slice(i + 1, pIdx)
+						let mBody = body.Slice(pIdx + 1, body.Len()).Trim()
+						let params: List[String] = []
+						var isVariadic = false
+						if rawParams.Trim().Len() > 0 {
+							let parts = rawParams.Split(",")
+							for p in parts {
+								let pt = p.Trim()
+								if pt == "..." {
+									isVariadic = true
+								} else if pt.EndsWith("...") {
+									isVariadic = true
+								} else if pt.Len() > 0 {
+									params.Push(pt)
+								}
+							}
+						}
+						objMacros.Set(name, .None)
+						funcMacros.Set(name, .Some(FuncMacro{ params: params; isVariadic: isVariadic; body: mBody }))
+					}
+					continue
+				}
+				funcMacros.Set(name, .None)
 				let valRaw = body.Slice(i, body.Len()).Trim()
 				if IsNoiseMacroExpansion(valRaw) {
 					if !IsTypeKeyword(name) && name != "typedef" {
 						noiseMacros.Set(name, true)
+						objMacros.Set(name, .Some(""))
 					}
 					continue
 				}
@@ -722,6 +1450,7 @@ fun PreprocessHeader(rawSrc: String) -> PreprocResult {
 						isUnsigned: false
 						isU64: false
 					})
+					objMacros.Set(name, .None)
 				} else {
 					if let .Some(v) = EvalCConstExpr(valRaw, constMap) {
 						constMap.Set(name, v)
@@ -731,23 +1460,25 @@ fun PreprocessHeader(rawSrc: String) -> PreprocResult {
 							isUnsigned: HasUnsignedMarker(valRaw)
 							isU64: HasUnsigned64Marker(valRaw)
 						})
+						objMacros.Set(name, .None)
+					} else if !IsTypeKeyword(name) && name != "typedef" {
+						objMacros.Set(name, .Some(valRaw))
 					}
 				}
 			}
 			continue
 		}
 
-		var skipping = false
-		for s in skipStack {
-			if s {
-				skipping = true
-				break
-			}
+		if IsCondActive(condStack) {
+			pendingChunk.Append(line)
+			pendingChunk.Append("\n")
+			hasPending = true
 		}
-		if !skipping {
-			sb.Append(line)
-			sb.Append("\n")
-		}
+	}
+
+	if hasPending {
+		let expanded = ExpandMacrosRec(pendingChunk.Build(), objMacros, funcMacros, expanding, 0)
+		sb.Append(expanded)
 	}
 
 	PreprocResult{
@@ -972,7 +1703,7 @@ def CParser {
 						}
 						continue
 					}
-					if IsNoiseQualifier(t) || self.noiseMacros.Has(t) {
+					if IsNoiseQualifier(t) || self.noiseMacros.Get(t) ?? false {
 						self.pos += 1
 						continue
 					}
@@ -986,7 +1717,7 @@ def CParser {
 	/// Skips trailing attributes/noexcept/macros appearing before `;` or `{` (e.g. `AL_API_NOEXCEPT`, `WGPU_STRUCTURE_ATTRIBUTE`, `__attribute__((...))`).
 
 	fun SkipTrailingAttrs(var self) {
-		for !self.IsEof() && !self.IsSym(";") && !self.IsSym("{") {
+		for !self.IsEof() && !self.IsSym(";") && !self.IsSym("{") && !self.IsSym(",") && !self.IsSym("}") {
 			match self.Cur().kind {
 				.Ident => {
 					self.pos += 1
@@ -1470,6 +2201,7 @@ def CParser {
 					}
 					_ = self.ExpectSym(")")
 					let fnRes = self.ParseParamList()
+					self.SkipTrailingAttrs()
 					let fnParamTypes: List[^CType] = []
 					for fp in fnRes.params {
 						fnParamTypes.Push(fp.ty)

@@ -288,3 +288,114 @@ fun TestCParserExportCallingConvNoexceptAndStaticConst(t: ^testing.Test) {
 	t.Equal(ir.funcs[6].params.Len(), 2)
 	t.Equal(ir.funcs[7].name, "custom_exported_fn")
 }
+
+@Test
+fun TestCParserFuncMacrosVariadicPasteAndConditionals(t: ^testing.Test) {
+	let hdr = """
+		#ifndef _MSC_VER
+		#define _In_
+		#define _In_opt_
+		#define _Outptr_
+		#define _Frees_ptr_opt_
+		#define _Check_return_
+		#define _Ret_maybenull_
+		#define _In_reads_(X)
+		#endif
+
+		#define ORT_API_CALL
+		#define NO_EXCEPTION
+		#define ORT_MUST_USE_RESULT
+		#define ORTCHAR_T char
+
+		#define ORT_RUNTIME_CLASS(X) 	struct Ort##X; 	typedef struct Ort##X Ort##X
+
+		ORT_RUNTIME_CLASS(Env);
+		ORT_RUNTIME_CLASS(Status);
+
+		#ifdef _MSC_VER
+		typedef _Return_type_success_(return == 0) OrtStatus* OrtStatusPtr;
+		#else
+		typedef OrtStatus* OrtStatusPtr;
+		#endif
+
+		#define ORT_API_T(RETURN_TYPE, NAME, ...) 	RETURN_TYPE(ORT_API_CALL* NAME)(__VA_ARGS__) NO_EXCEPTION
+
+		#define ORT_API2_STATUS(NAME, ...) 	_Check_return_ _Ret_maybenull_ OrtStatusPtr(ORT_API_CALL* NAME)(__VA_ARGS__) NO_EXCEPTION ORT_MUST_USE_RESULT
+
+		#define ORT_CLASS_RELEASE(X) void(ORT_API_CALL * Release##X)(_Frees_ptr_opt_ Ort##X * input)
+
+		#ifdef __DOXYGEN__
+		#undef ORT_API2_STATUS
+		#define ORT_API2_STATUS(NAME, ...) OrtStatus* NAME(__VA_ARGS__)
+		#undef ORT_CLASS_RELEASE
+		#define ORT_CLASS_RELEASE(X) void Release##X(Ort##X* input)
+		#endif
+
+		struct OrtApi {
+			OrtStatus*(ORT_API_CALL* CreateStatus)(int code, _In_ const char* msg) NO_EXCEPTION;
+			ORT_API2_STATUS(CreateEnv, int log_level, _In_ const char* logid,
+				_Outptr_ OrtEnv** out);
+			ORT_API_T(const ORTCHAR_T*, GetName, _In_ const OrtEnv* env, _In_reads_(n) const int* dims, int n);
+			ORT_CLASS_RELEASE(Env);
+			ORT_CLASS_RELEASE(Status);
+		};
+
+		struct OrtEditorApi {
+		#if defined(ORT_MINIMAL_BUILD)
+			const bool not_defined_in_this_build;
+		#else
+			ORT_API2_STATUS(CreateModel, _Outptr_ OrtEnv** out);
+		#endif
+		};
+		"""
+
+	let ir = match ParseCHeader(hdr) {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ParseCHeader failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Verify ORT_RUNTIME_CLASS opaque records
+	var hasEnv = false
+	var hasStatus = false
+	var apiIdx: I64 = -1
+	var editorIdx: I64 = -1
+	var i: I64 = 0
+	for i < ir.records.Len() {
+		let rec = ir.records[i]
+		if rec.name == "OrtEnv" && rec.isOpaque {
+			hasEnv = true
+		}
+		if rec.name == "OrtStatus" && rec.isOpaque {
+			hasStatus = true
+		}
+		if rec.name == "OrtApi" {
+			apiIdx = i
+		}
+		if rec.name == "OrtEditorApi" {
+			editorIdx = i
+		}
+		i += 1
+	}
+	t.Assert(hasEnv)
+	t.Assert(hasStatus)
+	t.Assert(apiIdx >= 0)
+	t.Assert(editorIdx >= 0)
+
+	// Verify OrtApi vtable field count and strict order
+	let api = ir.records[apiIdx]
+	t.Equal(api.fields.Len(), 5)
+	t.Equal(api.fields[0].name, "CreateStatus")
+	t.Equal(api.fields[1].name, "CreateEnv")
+	t.Equal(api.fields[2].name, "GetName")
+	t.Equal(api.fields[3].name, "ReleaseEnv")
+	t.Equal(api.fields[4].name, "ReleaseStatus")
+
+	// Verify #if defined(ORT_MINIMAL_BUILD) took #else branch
+	let editor = ir.records[editorIdx]
+	t.Equal(editor.fields.Len(), 1)
+	t.Equal(editor.fields[0].name, "CreateModel")
+}
