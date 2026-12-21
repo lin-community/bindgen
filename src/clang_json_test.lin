@@ -240,11 +240,7 @@ fun TestClangAstJsonCodegenBothModes(t: ^testing.Test) {
 	}
 	t.Assert(staticCode.Contains("@ReprC\npub struct DemoVec"))
 	t.Assert(staticCode.Contains("pub label: Array[U8, 32]"))
-	t.Assert(staticCode.Contains("""
-		@ReprC
-		@Union
-		pub struct DemoData
-		"""))
+	t.Assert(staticCode.Contains("@ReprC\n@Union\npub struct DemoData"))
 	t.Assert(staticCode.Contains("pub type DemoCtx = ffi.CVoid"))
 	t.Assert(staticCode.Contains("pub type DemoCallback = ?ffi.CFunc[(I32, ?*U8) -> Unit]"))
 	t.Assert(staticCode.Contains("@Extern(\"demo_create\", lib: \"demo\")"))

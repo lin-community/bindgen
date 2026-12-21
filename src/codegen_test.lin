@@ -528,11 +528,8 @@ fun TestCollidingRenamesVariadicLoaderMixedAndMissingInclude(t: ^testing.Test) {
 	t.Assert(dynCollideOut.Contains("pub fun FooBar(self)"))
 	t.Assert(dynCollideOut.Contains("pub fun FooBar_2(self)"))
 
-	// 2. Dynamic mode documents variadic omissions and closes replaced library handles.
-	let variadicHdr = """
-		int normal_fn(int x);
-		int variadic_fn(const char *fmt, ...);
-		"""
+	// 2. Dynamic mode documents variadic omissions and retires replaced library handles.
+	let variadicHdr = "int normal_fn(int x);\nint variadic_fn(const char *fmt, ...);"
 	var dynCfg = BindgenConfig.Default()
 	dynCfg.mode = .Dynamic
 	dynCfg.libName = "demo"
@@ -546,7 +543,8 @@ fun TestCollidingRenamesVariadicLoaderMixedAndMissingInclude(t: ^testing.Test) {
 	t.Assert(dynOut.Contains("pub fun NormalFn(self, x: I32)"))
 	t.Assert(dynOut.Contains("variadic C functions omitted"))
 	t.Assert(dynOut.Contains("variadic_fn"))
-	t.Assert(dynOut.Contains("DynClose(old.handle)"))
+	t.Assert(dynOut.Contains("RetireHandle(old.handle)"))
+	t.Assert(!dynOut.Contains("DynClose(old.handle)"))
 
 	// 3. Missing local include must be a hard error, not silently dropped.
 	_ = fs.WriteText(tmpDir + "/missing_inc.h", "#include \"definitely_missing_xyz_header.h\"\nint f(void);\n")
@@ -630,5 +628,383 @@ fun TestAnonymousUnionAndBitfieldCodegen(t: ^testing.Test) {
 		let tmpDir = ".lin/tmp/bindgen_regress"
 		_ = fs.EnsureDir(tmpDir)
 		VerifyGeneratedLinFile(t, linBin, tmpDir + "/anon_union_static.lin", out)
+	}
+}
+
+// Representative loader state machine mirroring the generated dynamic loader template.
+struct LoaderProbeApi {
+	handle: I64
+	path: String
+}
+
+unsafe var gLoaderProbeApi: ?^LoaderProbeApi = .None
+unsafe var gLoaderProbeRetired: List[I64] = []
+let gLoaderProbeLock: Channel[Bool] = Channel[Bool].New(1)
+let gLoaderProbeRelease: Channel[Bool] = Channel[Bool].New(1)
+
+fun LoaderProbeAcquire() {
+	for true {
+		match gLoaderProbeLock.TrySend(true) {
+			.Ok => {
+				return
+			}
+			.Full => {
+				_ = <-gLoaderProbeRelease
+			}
+			.Closed => {
+				panic "loader probe lock closed"
+			}
+		}
+	}
+}
+
+fun LoaderProbeUnlock() {
+	_ = <-gLoaderProbeLock
+	_ = gLoaderProbeRelease.TrySend(true)
+}
+
+fun LoaderProbeReset() {
+	LoaderProbeAcquire()
+	let fresh: List[I64] = []
+	unsafe {
+		gLoaderProbeApi = .None
+		gLoaderProbeRetired = fresh
+	}
+	LoaderProbeUnlock()
+}
+
+fun LoaderProbeOpen(path: String) -> ?^LoaderProbeApi {
+	if path == "" || path.Contains("missing") || path.Contains("nonexistent") {
+		return .None
+	}
+	.Some(box LoaderProbeApi{ handle: path.Len() as I64 + 1; path: path })
+}
+
+fun LoaderProbeLoadApiLocked(overridePath: String) -> ^LoaderProbeApi ! String {
+	if overridePath == "" {
+		if let .Some(cached) = unsafe { gLoaderProbeApi } {
+			return .Ok(cached)
+		}
+	}
+	let cand = if overridePath == "" { "libloaderprobe_default.so" } else { overridePath }
+	if let .Some(api) = LoaderProbeOpen(cand) {
+		if overridePath == "" {
+			unsafe {
+				gLoaderProbeApi = .Some(api)
+			}
+		}
+		return .Ok(api)
+	}
+	.Err("unable to load shared library")
+}
+
+fun LoaderProbeLoadApi(overridePath: String) -> ^LoaderProbeApi ! String {
+	LoaderProbeAcquire()
+	defer {
+		LoaderProbeUnlock()
+	}
+	LoaderProbeLoadApiLocked(overridePath)
+}
+
+fun LoaderProbeLoadLibraryFrom(path: String) -> Unit ! String {
+	LoaderProbeAcquire()
+	defer {
+		LoaderProbeUnlock()
+	}
+	if path == "" {
+		_ = try LoaderProbeLoadApiLocked("")
+		return .Ok(.())
+	}
+	let api = try LoaderProbeLoadApiLocked(path)
+	let prev = unsafe { gLoaderProbeApi }
+	unsafe {
+		gLoaderProbeApi = .Some(api)
+	}
+	if let .Some(old) = prev {
+		unsafe {
+			gLoaderProbeRetired.Push(old.handle)
+		}
+	}
+	.Ok(.())
+}
+
+fun LoaderProbeIsAvailable() -> Bool {
+	LoaderProbeAcquire()
+	defer {
+		LoaderProbeUnlock()
+	}
+	match LoaderProbeLoadApiLocked("") {
+		.Ok(_) => true
+		.Err(_) => false
+	}
+}
+
+fun LoaderProbeLoadedPath() -> String {
+	LoaderProbeAcquire()
+	defer {
+		LoaderProbeUnlock()
+	}
+	match unsafe { gLoaderProbeApi } {
+		.Some(api) => api.path
+		.None => ""
+	}
+}
+
+@Test
+fun TestDynamicLoaderTemplateSafetyAndProbeSemantics(t: ^testing.Test) {
+	var cfg = BindgenConfig.Default()
+	cfg.mode = .Dynamic
+	cfg.libName = "demo"
+	let out = match GenerateFromHeader("int demo_fn(int x);\n", cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Retirement pattern: replaced handles are retained until process exit, never immediately closed.
+	t.Assert(out.Contains("RetireHandle(old.handle)"))
+	t.Assert(!out.Contains("DynClose(old.handle)"))
+	t.Assert(out.Contains("gRetiredHandles.Push(handle)"))
+	// Channel semaphore serializes all public loader state access.
+	t.Assert(out.Contains("let gLoadLock: Channel[Bool] = Channel[Bool].New(1)"))
+	t.Assert(out.Contains("let gLoadReleaseSignal: Channel[Bool] = Channel[Bool].New(1)"))
+	t.Assert(out.Contains("pub fun LoadApi(overridePath: String) -> ^Api ! LoadError {\n\tAcquireLoadLock()"))
+	t.Assert(out.Contains("pub fun LoadLibraryFrom(path: String) -> Unit ! LoadError {\n\tAcquireLoadLock()"))
+	t.Assert(out.Contains("pub fun IsAvailable() -> Bool {\n\tAcquireLoadLock()"))
+	t.Assert(out.Contains("pub fun LoadedLibraryPath() -> String {\n\tAcquireLoadLock()"))
+	let switchIdx = out.IndexOf("gDefaultApi = .Some(api)")
+	let retireIdx = out.IndexOf("RetireHandle(old.handle)")
+	t.Assert(switchIdx >= 0 && retireIdx > switchIdx)
+
+	// Failed load before any load keeps the empty state.
+	LoaderProbeReset()
+	match LoaderProbeLoadLibraryFrom("/missing/libfirst.so") {
+		.Ok(_) => t.Error("expected failed load before any successful load")
+		.Err(_) => {}
+	}
+	t.Equal(LoaderProbeLoadedPath(), "")
+	t.Assert(LoaderProbeIsAvailable())
+
+	// Successful default load then failed explicit replacement preserves the prior API and path.
+	let first = match LoaderProbeLoadApi("") {
+		.Ok(api) => api
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(LoaderProbeLoadedPath(), "libloaderprobe_default.so")
+	t.Equal(unsafe { gLoaderProbeRetired.Len() }, 0)
+	match LoaderProbeLoadLibraryFrom("/missing/libbad.so") {
+		.Ok(_) => t.Error("expected missing path load to fail")
+		.Err(_) => {}
+	}
+	t.Equal(LoaderProbeLoadedPath(), "libloaderprobe_default.so")
+	match LoaderProbeLoadApi("") {
+		.Ok(again) => {
+			t.Equal(again.handle, first.handle)
+			t.Equal(again.path, first.path)
+		}
+		.Err(e) => t.Fail("cached API lost after failed load: " + e)
+	}
+	t.Assert(LoaderProbeIsAvailable())
+	t.Equal(unsafe { gLoaderProbeRetired.Len() }, 0)
+
+	// Successful replacement switches state atomically and retires the previous handle.
+	match LoaderProbeLoadLibraryFrom("/valid/libother.so") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("expected valid explicit load to succeed: " + e)
+			return
+		}
+	}
+	t.Equal(LoaderProbeLoadedPath(), "/valid/libother.so")
+	t.Equal(unsafe { gLoaderProbeRetired.Len() }, 1)
+	t.Equal(unsafe { gLoaderProbeRetired[0] }, first.handle)
+	match LoaderProbeLoadApi("") {
+		.Ok(switched) => t.Equal(switched.path, "/valid/libother.so")
+		.Err(e) => t.Fail("default API missing after switch: " + e)
+	}
+}
+
+fun LoaderProbeWorker(id: I64, iters: I64) -> I64 {
+	var ok: I64 = 1
+	var i: I64 = 0
+	for i < iters {
+		let lane = id % 4
+		if lane == 0 {
+			match LoaderProbeLoadLibraryFrom("/missing/libconcurrent.so") {
+				.Ok(_) => {
+					ok = 0
+				}
+				.Err(_) => {}
+			}
+		} else if lane == 1 {
+			match LoaderProbeLoadApi("") {
+				.Ok(api) => {
+					if api.path == "" {
+						ok = 0
+					}
+				}
+				.Err(_) => {
+					ok = 0
+				}
+			}
+		} else if lane == 2 {
+			if LoaderProbeIsAvailable() {
+				let p = LoaderProbeLoadedPath()
+				if p == "" {
+					ok = 0
+				}
+			} else {
+				ok = 0
+			}
+		} else {
+			let path = if i % 2 == 0 { "/valid/libswitch_a.so" } else { "/valid/libswitch_b.so" }
+			match LoaderProbeLoadLibraryFrom(path) {
+				.Ok(_) => {}
+				.Err(_) => {
+					ok = 0
+				}
+			}
+		}
+		i += 1
+	}
+	ok
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestDynamicLoaderProbeConcurrentAccess(t: ^testing.Test) {
+	LoaderProbeReset()
+	match LoaderProbeLoadLibraryFrom("/valid/libconcurrent_init.so") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("initial load failed: " + e)
+			return
+		}
+	}
+	let tasks: List[Task[I64]] = []
+	var i: I64 = 0
+	for i < 4 {
+		let id = i
+		tasks.Push(spawn { LoaderProbeWorker(id, 60) })
+		i += 1
+	}
+	for task in tasks {
+		t.Equal(task.Join(), 1)
+	}
+	t.Assert(LoaderProbeIsAvailable())
+	match LoaderProbeLoadApi("") {
+		.Ok(api) => t.Assert(api.path.Len() > 0)
+		.Err(e) => t.Fail("default API unavailable after concurrent access: " + e)
+	}
+}
+
+const GENERATED_LOADER_RUNTIME_MAIN: String = """
+	import loader
+
+	fun TryLoadPath(path: String) -> Bool {
+		match loader.LoadLibraryFrom(path) {
+			.Ok(_) => true
+			.Err(_) => false
+		}
+	}
+
+	pub fun Main() -> I64 {
+		let cands = ["/usr/lib/libSystem.B.dylib", "libSystem.B.dylib", "libc.so.6", "/lib/x86_64-linux-gnu/libc.so.6", "/lib/aarch64-linux-gnu/libc.so.6", "libm.so.6", "kernel32.dll"]
+		var loaded = ""
+		for c in cands {
+			if TryLoadPath(c) {
+				loaded = c
+				break
+			}
+		}
+		if loaded == "" {
+			Println("SKIP: no loadable system library found")
+			return 0
+		}
+		let beforePath = loader.LoadedLibraryPath()
+		if beforePath != loaded {
+			Println("FAIL: loaded path mismatch")
+			return 10
+		}
+		match loader.LoadApi("") {
+			.Ok(first) => {
+				match loader.LoadLibraryFrom("/definitely/nonexistent/bindgen_missing_lib.so") {
+					.Ok(_) => {
+						Println("FAIL: nonexistent library unexpectedly loaded")
+						return 11
+					}
+					.Err(_) => {}
+				}
+				if loader.LoadedLibraryPath() != beforePath {
+					Println("FAIL: loaded path changed after failed replacement")
+					return 12
+				}
+				match loader.LoadApi("") {
+					.Ok(again) => {
+						if again.Handle() != first.Handle() {
+							Println("FAIL: cached API handle changed after failed replacement")
+							return 13
+						}
+					}
+					.Err(_) => {
+						Println("FAIL: cached API lost after failed replacement")
+						return 14
+					}
+				}
+				if !loader.IsAvailable() {
+					Println("FAIL: IsAvailable false after failed replacement")
+					return 15
+				}
+			}
+			.Err(_) => {
+				Println("FAIL: cached LoadApi failed")
+				return 16
+			}
+		}
+		Println("OK")
+		0
+	}
+	"""
+
+@Test
+fun TestGeneratedDynamicLoaderRuntimePreservesStateOnFailure(t: ^testing.Test) {
+	let linBin = match FindLinBinary() {
+		.Some(p) => p
+		.None => {
+			return
+		}
+	}
+	let tmpDir = ".lin/tmp/bindgen_loader_runtime"
+	_ = fs.EnsureDir(tmpDir + "/src")
+	_ = fs.WriteText(tmpDir + "/lin.toml", "[package]\nname = \"loader_runtime\"\nversion = \"0.1.0\"\nentry = \"src\"\nlin = \">=0.19.1\"\n")
+	var cfg = BindgenConfig.Default()
+	cfg.mode = .Dynamic
+	cfg.libName = "loaderprobe"
+	let generated = match GenerateFromHeader("typedef int LoaderRuntimeOnly;\n", cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = fs.WriteText(tmpDir + "/src/loader.lin", generated)
+	_ = fs.WriteText(tmpDir + "/src/main.lin", GENERATED_LOADER_RUNTIME_MAIN)
+	var cmd = process.Command.New(linBin)
+	cmd.Arg("run")
+	cmd.Arg(".")
+	cmd.CurrentDir(tmpDir)
+	match cmd.Output() {
+		.Ok(o) => {
+			if !o.Success() {
+				t.Fail("generated loader runtime check failed:\n" + o.stdout + "\n" + o.stderr)
+			} else {
+				t.Assert(o.stdout.Contains("OK") || o.stdout.Contains("SKIP"))
+			}
+		}
+		.Err(e) => t.Fail("failed to run generated loader runtime check: " + e.message)
 	}
 }
