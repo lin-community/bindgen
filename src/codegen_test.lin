@@ -680,22 +680,42 @@ fun LoaderProbeOpen(path: String) -> ?^LoaderProbeApi {
 	.Some(box LoaderProbeApi{ handle: path.Len() as I64 + 1; path: path })
 }
 
+fun LoaderProbeCandidateLibraryPaths(overridePath: String) -> List[String] {
+	let list: List[String] = []
+	if overridePath != "" {
+		list.Push(overridePath)
+		return list
+	}
+	list.Push("libloaderprobe_default.so")
+	list
+}
+
 fun LoaderProbeLoadApiLocked(overridePath: String) -> ^LoaderProbeApi ! String {
 	if overridePath == "" {
 		if let .Some(cached) = unsafe { gLoaderProbeApi } {
 			return .Ok(cached)
 		}
 	}
-	let cand = if overridePath == "" { "libloaderprobe_default.so" } else { overridePath }
-	if let .Some(api) = LoaderProbeOpen(cand) {
-		if overridePath == "" {
-			unsafe {
-				gLoaderProbeApi = .Some(api)
-			}
+	let candidates = LoaderProbeCandidateLibraryPaths(overridePath)
+	var tried = ""
+	var i: I64 = 0
+	for i < candidates.Len() {
+		let cand = candidates[i]
+		if tried != "" {
+			tried = tried + ", "
 		}
-		return .Ok(api)
+		tried = tried + cand
+		if let .Some(api) = LoaderProbeOpen(cand) {
+			if overridePath == "" {
+				unsafe {
+					gLoaderProbeApi = .Some(api)
+				}
+			}
+			return .Ok(api)
+		}
+		i += 1
 	}
-	.Err("unable to load shared library")
+	.Err("unable to load shared library (tried: " + tried + ")")
 }
 
 fun LoaderProbeLoadApi(overridePath: String) -> ^LoaderProbeApi ! String {
@@ -773,15 +793,43 @@ fun TestDynamicLoaderTemplateSafetyAndProbeSemantics(t: ^testing.Test) {
 	t.Assert(out.Contains("pub fun LoadLibraryFrom(path: String) -> Unit ! LoadError {\n\tAcquireLoadLock()"))
 	t.Assert(out.Contains("pub fun IsAvailable() -> Bool {\n\tAcquireLoadLock()"))
 	t.Assert(out.Contains("pub fun LoadedLibraryPath() -> String {\n\tAcquireLoadLock()"))
+	// Explicit override paths are exact candidates; only empty overrides search env/defaults.
+	t.Assert(out.Contains("/// A non-empty `overridePath` is exact and never falls back to `envPath` or defaults."))
+	t.Assert(out.Contains("""
+		pub fun ResolveLibraryCandidates(overridePath: String, envPath: String, osName: String) -> List[String] {
+			let list: List[String] = []
+			if overridePath != "" {
+		"""))
+	t.Assert(out.Contains("pub fun CandidateLibraryPaths(overridePath: String) -> List[String] {\n\tif overridePath != \"\" {"))
+	t.Assert(out.Contains("""
+		let candidates = if overridePath != "" {
+				let exact: List[String] = []
+				exact.Push(overridePath)
+				exact
+			} else {
+				CandidateLibraryPaths("")
+			}
+		"""))
 	let switchIdx = out.IndexOf("gDefaultApi = .Some(api)")
 	let retireIdx = out.IndexOf("RetireHandle(old.handle)")
 	t.Assert(switchIdx >= 0 && retireIdx > switchIdx)
 
-	// Failed load before any load keeps the empty state.
+	// Candidate resolution: explicit path is exact; empty path keeps default search list.
+	let exactCandidates = LoaderProbeCandidateLibraryPaths("/missing/exact_only.so")
+	t.Equal(exactCandidates.Len(), 1)
+	t.Equal(exactCandidates[0], "/missing/exact_only.so")
+	let defaultCandidates = LoaderProbeCandidateLibraryPaths("")
+	t.Assert(defaultCandidates.Len() >= 1)
+	t.Equal(defaultCandidates[0], "libloaderprobe_default.so")
+
+	// Failed load before any load keeps the empty state and attempts only the explicit path.
 	LoaderProbeReset()
 	match LoaderProbeLoadLibraryFrom("/missing/libfirst.so") {
 		.Ok(_) => t.Error("expected failed load before any successful load")
-		.Err(_) => {}
+		.Err(e) => {
+			t.Assert(e.Contains("tried: /missing/libfirst.so"))
+			t.Assert(!e.Contains("libloaderprobe_default.so"))
+		}
 	}
 	t.Equal(LoaderProbeLoadedPath(), "")
 	t.Assert(LoaderProbeIsAvailable())
@@ -904,12 +952,22 @@ fun TestDynamicLoaderProbeConcurrentAccess(t: ^testing.Test) {
 
 const GENERATED_LOADER_RUNTIME_MAIN: String = """
 	import loader
+	import std.os
 
 	fun TryLoadPath(path: String) -> Bool {
 		match loader.LoadLibraryFrom(path) {
 			.Ok(_) => true
 			.Err(_) => false
 		}
+	}
+
+	fun ListContains(items: List[String], target: String) -> Bool {
+		var i: I64 = 0
+		for i < items.Len() {
+			if items[i] == target { return true }
+			i += 1
+		}
+		false
 	}
 
 	pub fun Main() -> I64 {
@@ -930,6 +988,24 @@ const GENERATED_LOADER_RUNTIME_MAIN: String = """
 			Println("FAIL: loaded path mismatch")
 			return 10
 		}
+		// Explicit path must attempt only that exact candidate; env/default list remains for "".
+		match os.SetEnv("LIN_LOADERPROBE_LIB", loaded) {
+			.Ok(_) => {}
+			.Err(_) => {
+				Println("FAIL: unable to set env var")
+				return 17
+			}
+		}
+		let exact = loader.CandidateLibraryPaths("/missing/only_this_library.so")
+		if exact.Len() != 1 || exact[0] != "/missing/only_this_library.so" {
+			Println("FAIL: explicit path appended fallback candidates")
+			return 18
+		}
+		let defaults = loader.CandidateLibraryPaths("")
+		if defaults.Len() < 2 || defaults[0] != loaded || !ListContains(defaults, loaded) {
+			Println("FAIL: empty path no longer honors env/default candidates")
+			return 19
+		}
 		match loader.LoadApi("") {
 			.Ok(first) => {
 				match loader.LoadLibraryFrom("/definitely/nonexistent/bindgen_missing_lib.so") {
@@ -937,7 +1013,12 @@ const GENERATED_LOADER_RUNTIME_MAIN: String = """
 						Println("FAIL: nonexistent library unexpectedly loaded")
 						return 11
 					}
-					.Err(_) => {}
+					.Err(err) => {
+						if !err.message.Contains("(tried: /definitely/nonexistent/bindgen_missing_lib.so); set ") {
+							Println("FAIL: explicit missing path attempted fallback candidates: " + err.message)
+							return 20
+						}
+					}
 				}
 				if loader.LoadedLibraryPath() != beforePath {
 					Println("FAIL: loaded path changed after failed replacement")
@@ -969,6 +1050,47 @@ const GENERATED_LOADER_RUNTIME_MAIN: String = """
 		0
 	}
 	"""
+
+@Test
+fun TestGeneratedDynamicLoaderExplicitPathExactCandidates(t: ^testing.Test) {
+	var cfg = BindgenConfig.Default()
+	cfg.mode = .Dynamic
+	cfg.libName = "sqlite"
+	cfg.envVar = "MY_SQLITE_LIB"
+	cfg.extraLibs = ["libsqlite3.dylib"]
+	let out = match GenerateFromHeader("int sqlite3_libversion_number(void);\n", cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Non-empty override branches return before env lookup and platform default candidates.
+	t.Assert(out.Contains("/// A non-empty `overridePath` is exact and never falls back to `envPath` or defaults."))
+	t.Assert(out.Contains("pub fun ResolveLibraryCandidates(overridePath: String, envPath: String, osName: String) -> List[String] {\n\tlet list: List[String] = []\n\tif overridePath != \"\" {\n\t\tAppendUnique(list, overridePath)\n\t\treturn list\n\t}\n\tAppendUnique(list, envPath)\n"))
+	t.Assert(out.Contains("""
+		pub fun CandidateLibraryPaths(overridePath: String) -> List[String] {
+			if overridePath != "" {
+				let exact: List[String] = []
+				exact.Push(overridePath)
+				return exact
+			}
+			let envPath = match os.LookupEnv("MY_SQLITE_LIB") {
+		"""))
+	t.Assert(out.Contains("""
+			let candidates = if overridePath != "" {
+				let exact: List[String] = []
+				exact.Push(overridePath)
+				exact
+			} else {
+				CandidateLibraryPaths("")
+			}
+		"""))
+	t.Assert(!out.Contains("let candidates = CandidateLibraryPaths(overridePath)"))
+	// Default candidates still include env/platform search when empty path is used.
+	t.Assert(out.Contains("libsqlite3.dylib"))
+	t.Assert(out.Contains("/opt/homebrew/lib/libsqlite.dylib"))
+}
 
 @Test
 fun TestGeneratedDynamicLoaderRuntimePreservesStateOnFailure(t: ^testing.Test) {
