@@ -558,7 +558,7 @@ pub fun RunClangAstDump(headerPath: String, extraArgs: List[String]) -> HeaderIr
 			return .Err(BindgenError.New("clang", "failed to launch clang: " + e.message))
 		}
 	}
-	if !out.Success() {
+	if !out.IsSuccess() {
 		return .Err(BindgenError.New("clang", "clang exited with status " + I64ToString(out.status) + ": " + out.stderr))
 	}
 	ParseClangAstJson(out.stdout)

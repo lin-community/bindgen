@@ -60,7 +60,6 @@ fun TestPrefixFilteringAndRenaming(t: ^testing.Test) {
 	cfg.rename = .Pascal
 
 	let code = match GenerateFromHeader(REALISTIC_HEADER, cfg) {
-
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -110,16 +109,16 @@ fun TestCliArgsParsing(t: ^testing.Test) {
 fun FindLinBinary() -> ?String {
 	let home = os.Env("LIN_HOME")
 	if home.Len() > 0 {
-		let cand = if os.HostOS() == "windows" { home + "\\bin\\lin.exe" } else { home + "/bin/lin" }
+		let cand = if BuildTarget.OS == .Windows { home + "\\bin\\lin.exe" } else { home + "/bin/lin" }
 		if fs.Exists(cand) { return .Some(cand) }
 	}
-	if os.HostOS() == "windows" && fs.Exists("D:\\Projects\\lin\\.lin\\bin\\lin.exe") {
+	if BuildTarget.OS == .Windows && fs.Exists("D:\\Projects\\lin\\.lin\\bin\\lin.exe") {
 		return .Some("D:\\Projects\\lin\\.lin\\bin\\lin.exe")
 	}
 	var cmd = process.Command.New("lin")
 	cmd.Arg("version")
 	match cmd.Output() {
-		.Ok(o) => if o.Success() { .Some("lin") } else { .None }
+		.Ok(o) => if o.IsSuccess() { .Some("lin") } else { .None }
 		.Err(_) => .None
 	}
 }
@@ -139,7 +138,7 @@ fun VerifyGeneratedLinFile(t: ^testing.Test, linBin: String, filePath: String, c
 	fmtCmd.Arg(filePath)
 	match fmtCmd.Output() {
 		.Ok(o) => {
-			if !o.Success() {
+			if !o.IsSuccess() {
 				t.Fail("lin fmt --check failed on " + filePath + ":\n" + o.stdout + "\n" + o.stderr)
 			}
 		}
@@ -152,7 +151,7 @@ fun VerifyGeneratedLinFile(t: ^testing.Test, linBin: String, filePath: String, c
 	chkCmd.Arg(filePath)
 	match chkCmd.Output() {
 		.Ok(o) => {
-			if !o.Success() {
+			if !o.IsSuccess() {
 				t.Fail("lin check --deny-warnings failed on " + filePath + ":\n" + o.stdout + "\n" + o.stderr)
 			}
 		}
@@ -369,7 +368,6 @@ fun TestUnsigned64DefinesAndOsRoutedExtraLibs(t: ^testing.Test) {
 	cfg.rename = .Pascal
 
 	let out = match GenerateFromHeader(hdr, cfg) {
-
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -382,9 +380,9 @@ fun TestUnsigned64DefinesAndOsRoutedExtraLibs(t: ^testing.Test) {
 	t.Assert(out.Contains("pub const FLAG_64: U64 = 1099511627776"))
 
 	// Verify per-OS routing of --libs candidates
-	let winIdx = out.IndexOf("if osName == \"windows\"")
-	let macIdx = out.IndexOf("} else if osName == \"macos\"")
-	let linIdx = out.IndexOf("} else {")
+	let winIdx = out.IndexOf("if osName == \"windows\"") ?? -1
+	let macIdx = out.IndexOf("} else if osName == \"macos\"") ?? -1
+	let linIdx = out.IndexOf("} else {") ?? -1
 	t.Assert(winIdx >= 0 && macIdx > winIdx && linIdx > macIdx)
 	let winBlock = out.Slice(winIdx, macIdx)
 	let macBlock = out.Slice(macIdx, linIdx)

@@ -107,7 +107,6 @@ fun ReadHeaderWithIncludes(filePath: String, rootDir: String, visited: Map[Strin
 	visited.Set(key, true)
 
 	let headerText = match fs.ReadText(filePath) {
-
 		.Ok(s) => s
 		.Err(e) => {
 			return .Err(BindgenError.New("io", "failed to read input header '" + filePath + "': " + e.message))
@@ -377,7 +376,6 @@ pub fun RunCli(argv: List[String]) -> I64 {
 	}
 
 	let opts = match ParseCliArgs(args) {
-
 		.Ok(o) => o
 		.Err(e) => {
 			os.WriteStderr(e.ToString() + "\n")
@@ -399,7 +397,6 @@ pub fun RunCli(argv: List[String]) -> I64 {
 	}
 
 	let generated = match GenerateFromFiles(opts.inputPaths, opts.config) {
-
 		.Ok(code) => code
 		.Err(e) => {
 			os.WriteStderr(e.ToString() + "\n")

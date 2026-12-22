@@ -39,7 +39,6 @@ fun TestCParserDefinesAndExpressions(t: ^testing.Test) {
 		"""
 
 	let ir = match ParseCHeader(hdr) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail("ParseCHeader failed: " + e.ToString())
@@ -123,7 +122,6 @@ fun TestCParserEnumsStructsUnionsOpaquesAndFuncPtrs(t: ^testing.Test) {
 		"""
 
 	let ir = match ParseCHeader(hdr) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail("ParseCHeader failed: " + e.ToString())
@@ -215,7 +213,6 @@ fun TestCParserExportCallingConvNoexceptAndStaticConst(t: ^testing.Test) {
 		"""
 
 	let ir = match ParseCHeader(hdr) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail("ParseCHeader failed: " + e.ToString())
@@ -350,7 +347,6 @@ fun TestCParserFuncMacrosVariadicPasteAndConditionals(t: ^testing.Test) {
 		"""
 
 	let ir = match ParseCHeader(hdr) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail("ParseCHeader failed: " + e.ToString())
