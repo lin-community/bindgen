@@ -261,7 +261,7 @@ pub struct CliOptions {
 
 /// Returns the formatted CLI help text for `bindgen`.
 pub fun CliHelpText() -> String {
-	"bindgen 0.1.3 - Pure-Lin C header to Lin FFI binding generator\n\n" + "Usage:\n" + "  bindgen --input <header.h|ast.json> [options]\n\n" + "Options:\n" + "  -i, --input <path>          Input C header (.h) or Clang AST JSON (.json) file (repeatable; local #include \"...\" expanded)\n" + "  -o, --output <path>         Output .lin file path (defaults to stdout)\n" + "      --mode <static|dynamic> Output mode: static (@Extern) or dynamic (dlopen/LoadLibraryA) [default: static]\n" + "      --lib <name>            Library name for @Extern(..., lib:) or dynamic candidates\n" + "      --libs <c1,c2,...>      Extra comma-separated dynamic library candidate names\n" + "      --env <VAR>             Environment variable override name in dynamic mode (default: LIN_<LIB>_LIB)\n" + "      --allow-prefix <pfx>    Include only symbols starting with prefix (repeatable or comma-separated)\n" + "      --block-prefix <pfx>    Exclude symbols starting with prefix (repeatable or comma-separated)\n" + "      --strip-prefix <pfx>    Strip prefix from generated Lin names (repeatable or comma-separated)\n" + "      --rename <pascal|keep>  Symbol renaming style [default: pascal]\n" + "      --clang                 Invoke `clang -Xclang -ast-dump=json` on C header input\n" + "      --clang-arg <arg>       Extra argument passed to clang (repeatable, e.g. -I/path)\n" + "  -h, --help                  Show this help message\n" + "  -V, --version               Show version\n"
+	"bindgen 0.1.4 - Pure-Lin C header to Lin FFI binding generator\n\n" + "Usage:\n" + "  bindgen --input <header.h|ast.json> [options]\n\n" + "Options:\n" + "  -i, --input <path>          Input C header (.h) or Clang AST JSON (.json) file (repeatable; local #include \"...\" expanded)\n" + "  -o, --output <path>         Output .lin file path (defaults to stdout)\n" + "      --mode <static|dynamic> Output mode: static (@Extern) or dynamic (dlopen/LoadLibraryA) [default: static]\n" + "      --lib <name>            Library name for @Extern(..., lib:) or dynamic candidates\n" + "      --libs <c1,c2,...>      Extra comma-separated dynamic library candidate names\n" + "      --env <VAR>             Environment variable override name in dynamic mode (default: LIN_<LIB>_LIB)\n" + "      --allow-prefix <pfx>    Include only symbols starting with prefix (repeatable or comma-separated)\n" + "      --block-prefix <pfx>    Exclude symbols starting with prefix (repeatable or comma-separated)\n" + "      --strip-prefix <pfx>    Strip prefix from generated Lin names (repeatable or comma-separated)\n" + "      --rename <pascal|keep>  Symbol renaming style [default: pascal]\n" + "      --clang                 Invoke `clang -Xclang -ast-dump=json` on C header input\n" + "      --clang-arg <arg>       Extra argument passed to clang (repeatable, e.g. -I/path)\n" + "  -h, --help                  Show this help message\n" + "  -V, --version               Show version\n"
 }
 
 fun PushSplitComma(list: List[String], raw: String) {
@@ -417,7 +417,7 @@ pub fun RunCli(argv: List[String]) -> I64 {
 		return 0
 	}
 	if opts.showVersion {
-		os.WriteStdout("bindgen 0.1.3\n")
+		os.WriteStdout("bindgen 0.1.4\n")
 		return 0
 	}
 	if opts.inputPaths.Len() == 0 {
