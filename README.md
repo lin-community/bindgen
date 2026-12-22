@@ -1,6 +1,6 @@
 # bindgen
 
-Pure-Lin C header to `std.ffi` binding generator with both a reusable library API and a standalone CLI executable.
+Pure-Lin C header to Lin FFI binding generator with both a reusable library API and a standalone CLI executable. Generated bindings use `core.ffi` for C ABI types (`CChar`..`CVoid`, `CFunc`, `CStr`) and `std.ffi` for C-string helpers (`ToCString`/`StringFromC`/`StringFromBytes`).
 
 ## Features
 

@@ -16,18 +16,22 @@ struct CTok {
 	intVal: I64
 }
 
+@NoGC
 fun IsIdentStart(b: U8) -> Bool {
 	b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b == b'_'
 }
 
+@NoGC
 fun IsIdentCont(b: U8) -> Bool {
 	IsIdentStart(b) || b >= b'0' && b <= b'9'
 }
 
+@NoGC
 fun IsDigit(b: U8) -> Bool {
 	b >= b'0' && b <= b'9'
 }
 
+@NoGC
 fun HexDigitVal(b: U8) -> I64 {
 	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
 	if b >= b'a' && b <= b'f' { return 10 + (b - b'a') as I64 }
@@ -50,7 +54,7 @@ pub fun ParseCIntLiteral(raw: String) -> ?I64 {
 		}
 	}
 	if end == 0 { return .None }
-	let core = s.Slice(0, end)
+	let core = s[0..end]
 	let maxU64: U64 = 0xFFFFFFFFFFFFFFFF as U64
 	var base: U64 = 10 as U64
 	var i: I64 = 0
@@ -113,7 +117,7 @@ fun HasUnsigned64Marker(expr: String) -> Bool {
 			for i < n && (IsIdentCont(expr.ByteAt(i)) || expr.ByteAt(i) == b'\'') {
 				i += 1
 			}
-			let lit = expr.Slice(start, i)
+			let lit = expr[start..i]
 			var uCount: I64 = 0
 			var lCount: I64 = 0
 			var j = lit.Len() - 1
@@ -150,7 +154,7 @@ fun HasUnsignedMarker(expr: String) -> Bool {
 			for i < n && (IsIdentCont(expr.ByteAt(i)) || expr.ByteAt(i) == b'\'') {
 				i += 1
 			}
-			let lit = expr.Slice(start, i)
+			let lit = expr[start..i]
 			if HasUnsignedSuffix(lit) { return true }
 		} else {
 			i += 1
@@ -184,7 +188,7 @@ fun HasHugeUnsignedLiteral(expr: String) -> Bool {
 			for i < n && (IsIdentCont(expr.ByteAt(i)) || expr.ByteAt(i) == b'\'') {
 				i += 1
 			}
-			let lit = expr.Slice(start, i)
+			let lit = expr[start..i]
 			if let .Some(v) = ParseCIntLiteral(lit) {
 				if v < 0 { return true }
 			}
@@ -209,7 +213,7 @@ fun IsOverflowingIntLiteral(raw: String) -> Bool {
 		}
 	}
 	if end == 0 { return false }
-	let core = s.Slice(0, end)
+	let core = s[0..end]
 	var base: I64 = 10
 	var start: I64 = 0
 	if core.Len() >= 2 && core.ByteAt(0) == b'0' && (core.ByteAt(1) == b'x' || core.ByteAt(1) == b'X') {
@@ -259,7 +263,7 @@ fun HasOverflowingIntLiteral(expr: String) -> Bool {
 			for i < n && (IsIdentCont(expr.ByteAt(i)) || expr.ByteAt(i) == b'\'') {
 				i += 1
 			}
-			if IsOverflowingIntLiteral(expr.Slice(start, i)) { return true }
+			if IsOverflowingIntLiteral(expr[start..i]) { return true }
 		} else {
 			i += 1
 		}
@@ -350,6 +354,7 @@ fun JoinLineContinuations(src: String) -> String {
 }
 
 /// Decodes one C escape sequence starting at `src[pos]` (the byte after `\\`), advancing `pos`.
+@NoGC
 fun ParseCEscape(src: String, var pos: I64) -> I64 {
 	if pos >= src.Len() { return 0 }
 	let e = src.ByteAt(pos)
@@ -585,7 +590,7 @@ def ConstExprParser {
 					i += 1
 				}
 				if wordCount == 0 {
-					firstWord = self.src.Slice(s, i)
+					firstWord = self.src[s..i]
 				}
 				wordCount += 1
 			} else {
@@ -673,7 +678,7 @@ def ConstExprParser {
 							break
 						}
 					}
-					let lit = self.src.Slice(start, self.pos)
+					let lit = self.src[start..self.pos]
 					match ParseCIntLiteral(lit) {
 						.Some(v) => v
 						.None => {
@@ -686,7 +691,7 @@ def ConstExprParser {
 					for self.pos < self.src.Len() && IsIdentCont(self.src.ByteAt(self.pos)) {
 						self.pos += 1
 					}
-					let name = self.src.Slice(start, self.pos)
+					let name = self.src[start..self.pos]
 					if let .Some(v) = self.consts.Get(name) {
 						return v
 					}
@@ -996,14 +1001,17 @@ def PreprocCondParser {
 			for self.pos < self.src.Len() && (IsIdentCont(self.src.ByteAt(self.pos)) || self.src.ByteAt(self.pos) == b'\'') {
 				self.pos += 1
 			}
-			return ParseCIntLiteral(self.src.Slice(start, self.pos)) ?? 0
+			return match ParseCIntLiteral(self.src[start..self.pos]) {
+				.Some(v) => v
+				.None => 0 // C preprocessor conditions treat malformed integer tokens as 0
+			}
 		}
 		if IsIdentStart(b) {
 			let start = self.pos
 			for self.pos < self.src.Len() && IsIdentCont(self.src.ByteAt(self.pos)) {
 				self.pos += 1
 			}
-			let name = self.src.Slice(start, self.pos)
+			let name = self.src[start..self.pos]
 			if name == "defined" {
 				self.SkipWS()
 				let hasParen = self.Match1(b'(')
@@ -1012,11 +1020,11 @@ def PreprocCondParser {
 				for self.pos < self.src.Len() && IsIdentCont(self.src.ByteAt(self.pos)) {
 					self.pos += 1
 				}
-				let mName = self.src.Slice(mStart, self.pos)
+				let mName = self.src[mStart..self.pos]
 				if hasParen {
 					_ = self.Match1(b')')
 				}
-				return if self.definedMacros.Get(mName) ?? false { 1 } else { 0 }
+				return if self.definedMacros.GetOr(mName, false) { 1 } else { 0 }
 			}
 			self.SkipWS()
 			// Unknown function-like macro call in #if (e.g. `__has_feature(x)`): treat as 0.
@@ -1065,7 +1073,7 @@ fun TokenizeMacroBody(body: String) -> List[MacroTok] {
 				isWS: true
 				isIdent: false
 				isPaste: false
-				text: body.Slice(start, i)
+				text: body[start..i]
 			})
 			continue
 		}
@@ -1088,7 +1096,7 @@ fun TokenizeMacroBody(body: String) -> List[MacroTok] {
 				isWS: false
 				isIdent: false
 				isPaste: false
-				text: body.Slice(start, i)
+				text: body[start..i]
 			})
 			continue
 		}
@@ -1111,7 +1119,7 @@ fun TokenizeMacroBody(body: String) -> List[MacroTok] {
 				isWS: false
 				isIdent: true
 				isPaste: false
-				text: body.Slice(start, i)
+				text: body[start..i]
 			})
 			continue
 		}
@@ -1119,7 +1127,7 @@ fun TokenizeMacroBody(body: String) -> List[MacroTok] {
 			isWS: false
 			isIdent: false
 			isPaste: false
-			text: body.Slice(i, i + 1)
+			text: body[i..i + 1]
 		})
 		i += 1
 	}
@@ -1282,7 +1290,7 @@ fun ParseMacroCallArgs(src: String, openParenPos: I64) -> MacroCallArgsResult {
 		if b == b')' {
 			depth -= 1
 			if depth == 0 {
-				let piece = src.Slice(argStart, i).Trim()
+				let piece = src[argStart..i].Trim()
 				if args.Len() > 0 || piece.Len() > 0 {
 					args.Push(piece)
 				}
@@ -1292,7 +1300,7 @@ fun ParseMacroCallArgs(src: String, openParenPos: I64) -> MacroCallArgsResult {
 			continue
 		}
 		if b == b',' && depth == 1 {
-			args.Push(src.Slice(argStart, i).Trim())
+			args.Push(src[argStart..i].Trim())
 			i += 1
 			argStart = i
 			continue
@@ -1332,8 +1340,8 @@ fun ExpandMacrosRec(src: String, objMacros: Map[String, ?String], funcMacros: Ma
 			for i < n && IsIdentCont(src.ByteAt(i)) {
 				i += 1
 			}
-			let ident = src.Slice(start, i)
-			if expanding.Get(ident) ?? false {
+			let ident = src[start..i]
+			if expanding.GetOr(ident, false) {
 				sb.Append(ident)
 				continue
 			}
@@ -1419,24 +1427,24 @@ fun PreprocessHeader(rawSrc: String) -> PreprocResult {
 				pendingChunk = StringBuilder.New()
 				hasPending = false
 			}
-			let rest = trimmed.Slice(1, trimmed.Len()).TrimLeft()
+			let rest = trimmed[1..trimmed.Len()].TrimLeft()
 			if rest.StartsWith("ifdef ") || rest.StartsWith("ifdef\t") {
 				let parent = IsCondActive(condStack)
-				let sym = rest.Slice(5, rest.Len()).Trim()
-				let cond = parent && definedMacros.Get(sym) ?? false
+				let sym = rest[5..rest.Len()].Trim()
+				let cond = parent && definedMacros.GetOr(sym, false)
 				condStack.Push(CondFrame{ parentActive: parent; branchTaken: cond; curActive: cond })
 				continue
 			}
 			if rest.StartsWith("ifndef ") || rest.StartsWith("ifndef\t") {
 				let parent = IsCondActive(condStack)
-				let sym = rest.Slice(6, rest.Len()).Trim()
-				let cond = parent && !(definedMacros.Get(sym) ?? false)
+				let sym = rest[6..rest.Len()].Trim()
+				let cond = parent && !definedMacros.GetOr(sym, false)
 				condStack.Push(CondFrame{ parentActive: parent; branchTaken: cond; curActive: cond })
 				continue
 			}
 			if rest.StartsWith("if ") || rest.StartsWith("if\t") || rest.StartsWith("if(") {
 				let parent = IsCondActive(condStack)
-				let condExpr = rest.Slice(2, rest.Len()).Trim()
+				let condExpr = rest[2..rest.Len()].Trim()
 				let cond = parent && EvalPreprocCond(condExpr, definedMacros, constMap)
 				condStack.Push(CondFrame{ parentActive: parent; branchTaken: cond; curActive: cond })
 				continue
@@ -1465,7 +1473,7 @@ fun PreprocessHeader(rawSrc: String) -> PreprocResult {
 							curActive: false
 						}
 					} else {
-						let condExpr = rest.Slice(4, rest.Len()).Trim()
+						let condExpr = rest[4..rest.Len()].Trim()
 						let ok = EvalPreprocCond(condExpr, definedMacros, constMap)
 						condStack[idx] = CondFrame{ parentActive: f.parentActive; branchTaken: ok; curActive: ok }
 					}
@@ -1482,13 +1490,13 @@ fun PreprocessHeader(rawSrc: String) -> PreprocResult {
 			if !IsCondActive(condStack) { continue }
 
 			if rest.StartsWith("undef ") || rest.StartsWith("undef\t") {
-				let sym = rest.Slice(5, rest.Len()).Trim()
+				let sym = rest[5..rest.Len()].Trim()
 				var uEnd: I64 = 0
 				for uEnd < sym.Len() && IsIdentCont(sym.ByteAt(uEnd)) {
 					uEnd += 1
 				}
 				if uEnd > 0 {
-					let uName = sym.Slice(0, uEnd)
+					let uName = sym[0..uEnd]
 					definedMacros.Set(uName, false)
 					noiseMacros.Set(uName, false)
 					objMacros.Set(uName, .None)
@@ -1498,13 +1506,13 @@ fun PreprocessHeader(rawSrc: String) -> PreprocResult {
 			}
 
 			if rest.StartsWith("define ") || rest.StartsWith("define\t") {
-				let body = rest.Slice(6, rest.Len()).TrimLeft()
+				let body = rest[6..rest.Len()].TrimLeft()
 				var i: I64 = 0
 				for i < body.Len() && IsIdentCont(body.ByteAt(i)) {
 					i += 1
 				}
 				if i == 0 { continue }
-				let name = body.Slice(0, i)
+				let name = body[0..i]
 				definedMacros.Set(name, true)
 				// Function-like macro: `#define FOO(x, ...) ...` (no whitespace before `(`)
 				if i < body.Len() && body.ByteAt(i) == b'(' {
@@ -1513,8 +1521,8 @@ fun PreprocessHeader(rawSrc: String) -> PreprocResult {
 						pIdx += 1
 					}
 					if pIdx < body.Len() {
-						let rawParams = body.Slice(i + 1, pIdx)
-						let mBody = body.Slice(pIdx + 1, body.Len()).Trim()
+						let rawParams = body[i + 1..pIdx]
+						let mBody = body[pIdx + 1..body.Len()].Trim()
 						let params: List[String] = []
 						var isVariadic = false
 						if rawParams.Trim().Len() > 0 {
@@ -1536,7 +1544,7 @@ fun PreprocessHeader(rawSrc: String) -> PreprocResult {
 					continue
 				}
 				funcMacros.Set(name, .None)
-				let valRaw = body.Slice(i, body.Len()).Trim()
+				let valRaw = body[i..body.Len()].Trim()
 				if IsNoiseMacroExpansion(valRaw) {
 					if !IsTypeKeyword(name) && name != "typedef" {
 						noiseMacros.Set(name, true)
@@ -1545,7 +1553,7 @@ fun PreprocessHeader(rawSrc: String) -> PreprocResult {
 					continue
 				}
 				if valRaw.ByteAt(0) == b'"' && valRaw.Len() >= 2 && valRaw.ByteAt(valRaw.Len() - 1) == b'"' {
-					let inner = UnescapeCString(valRaw.Slice(1, valRaw.Len() - 1))
+					let inner = UnescapeCString(valRaw[1..valRaw.Len() - 1])
 					consts.Push(CConst{
 						name: name
 						value: .Str(inner)
@@ -1623,7 +1631,7 @@ fun LexC(src: String) -> List[CTok] {
 					i += 1
 				}
 			}
-			let text = UnescapeCString(src.Slice(start, i))
+			let text = UnescapeCString(src[start..i])
 			if i < n && src.ByteAt(i) == b'"' {
 				i += 1
 			}
@@ -1651,7 +1659,7 @@ fun LexC(src: String) -> List[CTok] {
 			for i < n && IsIdentCont(src.ByteAt(i)) {
 				i += 1
 			}
-			toks.Push(CTok{ kind: .Ident; text: src.Slice(start, i); intVal: 0 })
+			toks.Push(CTok{ kind: .Ident; text: src[start..i]; intVal: 0 })
 			continue
 		}
 		if IsDigit(b) {
@@ -1659,8 +1667,11 @@ fun LexC(src: String) -> List[CTok] {
 			for i < n && (IsIdentCont(src.ByteAt(i)) || src.ByteAt(i) == b'.') {
 				i += 1
 			}
-			let lit = src.Slice(start, i)
-			let v = ParseCIntLiteral(lit) ?? 0
+			let lit = src[start..i]
+			let v = match ParseCIntLiteral(lit) {
+				.Some(parsed) => parsed
+				.None => 0 // token text is retained so the parser can reject malformed literals strictly
+			}
 			toks.Push(CTok{ kind: .IntLit; text: lit; intVal: v })
 			continue
 		}
@@ -1672,12 +1683,12 @@ fun LexC(src: String) -> List[CTok] {
 		if i + 1 < n {
 			let b2 = src.ByteAt(i + 1)
 			if b == b'<' && b2 == b'<' || b == b'>' && b2 == b'>' || b == b'=' && b2 == b'=' || b == b'!' && b2 == b'=' || b == b'<' && b2 == b'=' || b == b'>' && b2 == b'=' || b == b'&' && b2 == b'&' || b == b'|' && b2 == b'|' {
-				toks.Push(CTok{ kind: .Sym; text: src.Slice(i, i + 2); intVal: 0 })
+				toks.Push(CTok{ kind: .Sym; text: src[i..i + 2]; intVal: 0 })
 				i += 2
 				continue
 			}
 		}
-		toks.Push(CTok{ kind: .Sym; text: src.Slice(i, i + 1); intVal: 0 })
+		toks.Push(CTok{ kind: .Sym; text: src[i..i + 1]; intVal: 0 })
 		i += 1
 	}
 	toks.Push(CTok{ kind: .Eof; text: ""; intVal: 0 })
@@ -1811,7 +1822,7 @@ def CParser {
 						}
 						continue
 					}
-					if IsNoiseQualifier(t) || self.noiseMacros.Get(t) ?? false {
+					if IsNoiseQualifier(t) || self.noiseMacros.GetOr(t, false) {
 						self.pos += 1
 						continue
 					}
@@ -2148,9 +2159,17 @@ def CParser {
 				self.pos += 1
 				dims.Push(0)
 			} else {
-				let len = self.ParseAndEvalExpr("]", "") ?? 0
+				let dimRes = self.ParseAndEvalExprRaw("]", "")
+				match dimRes.value {
+					.Some(v) => dims.Push(v)
+					.None => {
+						if self.semanticErr.Len() == 0 {
+							self.semanticErr = "array dimension is not a valid integer constant expression: " + dimRes.raw
+						}
+						dims.Push(0)
+					}
+				}
 				_ = self.ExpectSym("]")
-				dims.Push(len)
 			}
 		}
 		var ty = elemTy
@@ -2833,7 +2852,7 @@ pub fun ParseNamedScalarOrType(name: String) -> ^CType {
 
 fun HasOpaqueByValueType(ty: CType, opaqueNames: Map[String, Bool]) -> Bool {
 	match ty {
-		.Named(n) => opaqueNames.Get(n) ?? false
+		.Named(n) => opaqueNames.GetOr(n, false)
 		.Array(elem, _) => HasOpaqueByValueType(*elem, opaqueNames)
 		_ => false
 	}

@@ -23,7 +23,7 @@ const CLANG_ANON_AND_ENUM_JSON: String = """
 	            { "kind": "FieldDecl", "name": "f", "type": { "qualType": "float" } }
 	          ]
 	        },
-	        { "kind": "FieldDecl", "name": "", "type": { "qualType": "union S::(anonymous at /tmp/anon.h:1:21)" } },
+	        { "kind": "FieldDecl", "name": "", "type": { "qualType": "union S::(anonymous at anon.h:1:21)" } },
 	        { "kind": "IndirectFieldDecl", "name": "i" },
 	        { "kind": "IndirectFieldDecl", "name": "f" },
 	        { "kind": "FieldDecl", "name": "tail", "type": { "qualType": "int" } }
@@ -46,7 +46,7 @@ const CLANG_ANON_AND_ENUM_JSON: String = """
 	            { "kind": "FieldDecl", "name": "y", "type": { "qualType": "float" } }
 	          ]
 	        },
-	        { "kind": "FieldDecl", "name": "inner", "type": { "qualType": "struct (unnamed struct at /tmp/anon.h:2:19)" } },
+	        { "kind": "FieldDecl", "name": "inner", "type": { "qualType": "struct (unnamed struct at anon.h:2:19)" } },
 	        { "kind": "FieldDecl", "name": "b", "type": { "qualType": "int" } }
 	      ]
 	    },
@@ -361,5 +361,14 @@ fun TestClangJsonAnonymousNestedRecordsAndHugeEnums(t: ^testing.Test) {
 	match ParseClangAstJson(implicitOverflowJson) {
 		.Ok(_) => t.Error("expected Clang JSON implicit enum increment overflow error")
 		.Err(e) => t.Assert(e.message.Contains("overflow"))
+	}
+}
+
+@Test
+fun TestInvalidAnonRecordArrayDimensionRejected(t: ^testing.Test) {
+	let badAnonArray = "{\"kind\":\"TranslationUnitDecl\",\"inner\":[{\"kind\":\"RecordDecl\",\"tagUsed\":\"struct\",\"name\":\"Outer\",\"completeDefinition\":true,\"inner\":[{\"kind\":\"RecordDecl\",\"tagUsed\":\"union\",\"inner\":[{\"kind\":\"FieldDecl\",\"name\":\"i\",\"type\":{\"qualType\":\"int\"}}]},{\"kind\":\"FieldDecl\",\"name\":\"anon\",\"type\":{\"qualType\":\"int[bad_dim]\"}}]}]}"
+	match ParseClangAstJson(badAnonArray) {
+		.Ok(_) => t.Error("expected invalid clang anonymous record array dimension error")
+		.Err(e) => t.Assert(e.message.Contains("array dimension"))
 	}
 }

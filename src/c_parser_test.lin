@@ -601,3 +601,19 @@ fun TestHugeEnumAndMacroOverflowErrors(t: ^testing.Test) {
 	}
 	t.Assert(okMacro.Contains("pub const BIG_OK: U64 = 0xFFFFFFFFFFFFFFFF"))
 }
+
+@Test
+fun TestInvalidArrayDimensionsRejected(t: ^testing.Test) {
+	match ParseCHeader("typedef struct BadArr { int x[1 +]; } BadArr;\n") {
+		.Ok(_) => t.Error("expected malformed array dimension error")
+		.Err(e) => t.Assert(e.message.Contains("array dimension"))
+	}
+	match ParseCHeader("typedef struct BadArr { int x[UNKNOWN_DIM]; } BadArr;\n") {
+		.Ok(_) => t.Error("expected unresolved array dimension error")
+		.Err(e) => t.Assert(e.message.Contains("array dimension"))
+	}
+	match ParseCHeader("typedef struct GoodArr { int x[2 + 2]; } GoodArr;\n") {
+		.Ok(ir) => t.Equal(ir.records[0].fields.Len(), 1)
+		.Err(e) => t.Fail("valid array dimension rejected: " + e.ToString())
+	}
+}

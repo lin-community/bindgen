@@ -3,6 +3,7 @@
 import std.process
 import std.strings
 
+@NoGC
 fun ParseJsonHex4(src: String, start: I64) -> ?I64 {
 	if start < 0 || start + 4 > src.Len() { return .None }
 	var v: I64 = 0
@@ -103,7 +104,7 @@ def AstJsonParser {
 	}
 
 	fun ParseNull(var self) -> ^AstJsonVal {
-		if self.pos + 4 <= self.src.Len() && self.src.Slice(self.pos, self.pos + 4) == "null" {
+		if self.pos + 4 <= self.src.Len() && self.src[self.pos..self.pos + 4] == "null" {
 			self.pos += 4
 		} else if self.err == "" {
 			self.err = "invalid null literal in JSON"
@@ -112,11 +113,11 @@ def AstJsonParser {
 	}
 
 	fun ParseBool(var self) -> ^AstJsonVal {
-		if self.pos + 4 <= self.src.Len() && self.src.Slice(self.pos, self.pos + 4) == "true" {
+		if self.pos + 4 <= self.src.Len() && self.src[self.pos..self.pos + 4] == "true" {
 			self.pos += 4
 			return box AstJsonVal.Bool(true)
 		}
-		if self.pos + 5 <= self.src.Len() && self.src.Slice(self.pos, self.pos + 5) == "false" {
+		if self.pos + 5 <= self.src.Len() && self.src[self.pos..self.pos + 5] == "false" {
 			self.pos += 5
 			return box AstJsonVal.Bool(false)
 		}
@@ -143,7 +144,7 @@ def AstJsonParser {
 				break
 			}
 		}
-		let raw = self.src.Slice(start, self.pos)
+		let raw = self.src[start..self.pos]
 		if isFloat { return box AstJsonVal.Num(raw) }
 		match ParseSignedDecimal(raw) {
 			.Some(v) => box AstJsonVal.Int(v)
@@ -418,7 +419,7 @@ fun ExtractClangReturnQualType(fnQualType: String) -> String {
 	// Note: for functions returning function pointers `void (*)(int) (double)`, fall back cleanly.
 	var i: I64 = 0
 	for i < fnQualType.Len() {
-		if fnQualType.ByteAt(i) == b'(' { return fnQualType.Slice(0, i).Trim() }
+		if fnQualType.ByteAt(i) == b'(' { return fnQualType[0..i].Trim() }
 		i += 1
 	}
 	fnQualType.Trim()
@@ -580,7 +581,7 @@ def ClangAstWalker {
 		name
 	}
 
-	fun ParseAnonFieldType(self, qType: String, anonName: String) -> ^CType {
+	fun ParseAnonFieldType(var self, qType: String, anonName: String) -> ^CType {
 		let t = qType.Trim()
 		var body = t
 		var ptrCount: I64 = 0
@@ -588,7 +589,7 @@ def ClangAstWalker {
 			let b = body.ByteAt(body.Len() - 1)
 			if b == b'*' {
 				ptrCount += 1
-				body = body.Slice(0, body.Len() - 1).TrimRight()
+				body = body[0..body.Len() - 1].TrimRight()
 			} else {
 				break
 			}
@@ -600,9 +601,17 @@ def ClangAstWalker {
 				lb -= 1
 			}
 			if lb < 0 { break }
-			let dimStr = body.Slice(lb + 1, body.Len() - 1).Trim()
-			dims.Push(ParseCIntLiteral(dimStr) ?? 0)
-			body = body.Slice(0, lb).TrimRight()
+			let dimStr = body[lb + 1..body.Len() - 1].Trim()
+			dims.Push(match ParseCIntLiteral(dimStr) {
+				.Some(v) => v
+				.None => {
+					if self.err.Len() == 0 {
+						self.err = "invalid array dimension in anonymous record: " + dimStr
+					}
+					0
+				}
+			})
+			body = body[0..lb].TrimRight()
 		}
 		var ty: ^CType = box CType.Named(anonName)
 		var di: I64 = 0
@@ -845,7 +854,7 @@ pub fun RunClangAstDump(headerPath: String, extraArgs: List[String]) -> HeaderIr
 			return .Err(BindgenError.New("clang", "failed to launch clang: " + e.message))
 		}
 	}
-	if !out.Success() {
+	if !out.IsSuccess() {
 		return .Err(BindgenError.New("clang", "clang exited with status " + I64ToString(out.status) + ": " + out.stderr))
 	}
 	ParseClangAstJson(out.stdout)

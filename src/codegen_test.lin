@@ -109,7 +109,7 @@ fun TestCliArgsParsing(t: ^testing.Test) {
 fun FindLinBinary() -> ?String {
 	let home = os.Env("LIN_HOME")
 	if home.Len() > 0 {
-		if os.HostOS() == "windows" {
+		if os.HostOs() == "windows" {
 			for cand in [home + "\\bin\\lin.exe", home + "\\.lin\\bin\\lin.exe"] {
 				if fs.Exists(cand) { return .Some(cand) }
 			}
@@ -119,13 +119,10 @@ fun FindLinBinary() -> ?String {
 			}
 		}
 	}
-	if os.HostOS() == "windows" && fs.Exists("D:\\Projects\\lin\\.lin\\bin\\lin.exe") {
-		return .Some("D:\\Projects\\lin\\.lin\\bin\\lin.exe")
-	}
 	var cmd = process.Command.New("lin")
 	cmd.Arg("version")
 	match cmd.Output() {
-		.Ok(o) => if o.Success() { .Some("lin") } else { .None }
+		.Ok(o) => if o.IsSuccess() { .Some("lin") } else { .None }
 		.Err(_) => .None
 	}
 }
@@ -145,7 +142,7 @@ fun VerifyGeneratedLinFile(t: ^testing.Test, linBin: String, filePath: String, c
 	fmtCmd.Arg(filePath)
 	match fmtCmd.Output() {
 		.Ok(o) => {
-			if !o.Success() {
+			if !o.IsSuccess() {
 				t.Fail("lin fmt --check failed on " + filePath + ":\n" + o.stdout + "\n" + o.stderr)
 			}
 		}
@@ -158,7 +155,7 @@ fun VerifyGeneratedLinFile(t: ^testing.Test, linBin: String, filePath: String, c
 	chkCmd.Arg(filePath)
 	match chkCmd.Output() {
 		.Ok(o) => {
-			if !o.Success() {
+			if !o.IsSuccess() {
 				t.Fail("lin check --deny-warnings failed on " + filePath + ":\n" + o.stdout + "\n" + o.stderr)
 			}
 		}
@@ -175,7 +172,7 @@ fun TestGeneratedCodePassesLinCheckAndFmt(t: ^testing.Test) {
 		}
 	}
 
-	let tmpDir = ".lin/tmp/bindgen_verify"
+	let tmpDir = t.TempDir()
 	_ = fs.EnsureDir(tmpDir)
 
 	// 1. Static mode (PascalCase) from built-in C parser
@@ -311,7 +308,7 @@ fun TestRaylibAndSdl3HeadersPassLinCheckAndFmt(t: ^testing.Test) {
 			return
 		}
 	}
-	let tmpDir = ".lin/tmp/bindgen_verify"
+	let tmpDir = t.TempDir()
 	_ = fs.EnsureDir(tmpDir)
 
 	var rlCfg = BindgenConfig.Default()
@@ -391,9 +388,9 @@ fun TestUnsigned64DefinesAndOsRoutedExtraLibs(t: ^testing.Test) {
 	t.Assert(out.Contains("pub const HUGE_HEX: U64 = 0xFFFFFFFFFFFFFFFF"))
 
 	// Verify per-OS routing of --libs candidates
-	let winIdx = out.IndexOf("if osName == \"windows\"")
-	let macIdx = out.IndexOf("} else if osName == \"macos\"")
-	let linIdx = out.IndexOf("} else {")
+	let winIdx = out.IndexOf("if osName == \"windows\"") ?? -1
+	let macIdx = out.IndexOf("} else if osName == \"macos\"") ?? -1
+	let linIdx = out.IndexOf("} else {") ?? -1
 	t.Assert(winIdx >= 0 && macIdx > winIdx && linIdx > macIdx)
 	let winBlock = out.Slice(winIdx, macIdx)
 	let macBlock = out.Slice(macIdx, linIdx)
@@ -412,7 +409,7 @@ fun TestUnsigned64DefinesAndOsRoutedExtraLibs(t: ^testing.Test) {
 	t.Assert(!linBlock.Contains("zstd_custom.dll"))
 
 	if let .Some(linBin) = FindLinBinary() {
-		let tmpDir = ".lin/tmp/bindgen_verify"
+		let tmpDir = t.TempDir()
 		_ = fs.EnsureDir(tmpDir)
 		VerifyGeneratedLinFile(t, linBin, tmpDir + "/zstd_u64_dynamic.lin", out)
 	}
@@ -420,7 +417,7 @@ fun TestUnsigned64DefinesAndOsRoutedExtraLibs(t: ^testing.Test) {
 
 @Test
 fun TestMultiHeaderIncludesAndZeroFuncFmt(t: ^testing.Test) {
-	let tmpDir = ".lin/tmp/bindgen_multi_hdr"
+	let tmpDir = t.TempDir()
 	_ = fs.EnsureDir(tmpDir + "/sub")
 	_ = fs.WriteText(tmpDir + "/sub/types.h", "typedef unsigned int MyUint;\n")
 	_ = fs.WriteText(tmpDir + "/sub/a.h", "#include \"types.h\"\nAL_API void AL_APIENTRY fn_a(MyUint x) AL_API_NOEXCEPT;\n")
@@ -481,7 +478,7 @@ fun TestMultiHeaderIncludesAndZeroFuncFmt(t: ^testing.Test) {
 
 @Test
 fun TestCollidingRenamesVariadicLoaderMixedAndMissingInclude(t: ^testing.Test) {
-	let tmpDir = ".lin/tmp/bindgen_regress"
+	let tmpDir = t.TempDir()
 	_ = fs.EnsureDir(tmpDir)
 
 	// 1. Colliding renamed types/functions/constants are disambiguated, not silently skipped.
@@ -625,7 +622,7 @@ fun TestAnonymousUnionAndBitfieldCodegen(t: ^testing.Test) {
 	t.Assert(!filteredOut.Contains("PackedBits"))
 
 	if let .Some(linBin) = FindLinBinary() {
-		let tmpDir = ".lin/tmp/bindgen_regress"
+		let tmpDir = t.TempDir()
 		_ = fs.EnsureDir(tmpDir)
 		VerifyGeneratedLinFile(t, linBin, tmpDir + "/anon_union_static.lin", out)
 	}
@@ -810,8 +807,8 @@ fun TestDynamicLoaderTemplateSafetyAndProbeSemantics(t: ^testing.Test) {
 				CandidateLibraryPaths("")
 			}
 		"""))
-	let switchIdx = out.IndexOf("gDefaultApi = .Some(api)")
-	let retireIdx = out.IndexOf("RetireHandle(old.handle)")
+	let switchIdx = out.IndexOf("gDefaultApi = .Some(api)") ?? -1
+	let retireIdx = out.IndexOf("RetireHandle(old.handle)") ?? -1
 	t.Assert(switchIdx >= 0 && retireIdx > switchIdx)
 
 	// Candidate resolution: explicit path is exact; empty path keeps default search list.
@@ -1100,7 +1097,7 @@ fun TestGeneratedDynamicLoaderRuntimePreservesStateOnFailure(t: ^testing.Test) {
 			return
 		}
 	}
-	let tmpDir = ".lin/tmp/bindgen_loader_runtime"
+	let tmpDir = t.TempDir()
 	_ = fs.EnsureDir(tmpDir + "/src")
 	_ = fs.WriteText(tmpDir + "/lin.toml", "[package]\nname = \"loader_runtime\"\nversion = \"0.1.0\"\nentry = \"src\"\nlin = \">=0.19.1\"\n")
 	var cfg = BindgenConfig.Default()
@@ -1121,7 +1118,7 @@ fun TestGeneratedDynamicLoaderRuntimePreservesStateOnFailure(t: ^testing.Test) {
 	cmd.CurrentDir(tmpDir)
 	match cmd.Output() {
 		.Ok(o) => {
-			if !o.Success() {
+			if !o.IsSuccess() {
 				t.Fail("generated loader runtime check failed:\n" + o.stdout + "\n" + o.stderr)
 			} else {
 				t.Assert(o.stdout.Contains("OK") || o.stdout.Contains("SKIP"))
@@ -1129,4 +1126,39 @@ fun TestGeneratedDynamicLoaderRuntimePreservesStateOnFailure(t: ^testing.Test) {
 		}
 		.Err(e) => t.Fail("failed to run generated loader runtime check: " + e.message)
 	}
+}
+
+@Test
+fun TestGeneratedBindingsUseCoreFfiAndStdFFIHelpers(t: ^testing.Test) {
+	var staticCfg = BindgenConfig.Default()
+	staticCfg.mode = .Static
+	staticCfg.libName = "zstd"
+	let staticOut = match GenerateFromHeader("typedef struct Foo { int x; } Foo;\nvoid f(Foo *p, void *q);\n", staticCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(staticOut.Contains("import core.ffi\n"))
+	t.Assert(!staticOut.Contains("import std.ffi"))
+
+	var dynCfg = BindgenConfig.Default()
+	dynCfg.mode = .Dynamic
+	dynCfg.libName = "zstd"
+	let dynOut = match GenerateFromHeader("void f(void *p);\n", dynCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(dynOut.Contains("import core.ffi\n"))
+	t.Assert(dynOut.Contains("import std.alloc\n"))
+	t.Assert(dynOut.Contains("import std.ffi as sffi\n"))
+	t.Assert(!dynOut.Contains("unsafe ffi.ToCString("))
+	t.Assert(dynOut.Contains("match sffi.ToCString("))
+	t.Assert(dynOut.Contains("unsafe alloc.Free("))
+	t.Assert(!dynOut.Contains("ffi.Free("))
+	t.Assert(dynOut.Contains(".None => .None"))
 }
