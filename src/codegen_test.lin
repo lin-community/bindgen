@@ -143,7 +143,7 @@ fun VerifyGeneratedLinFile(t: ^testing.Test, linBin: String, filePath: String, c
 	match fmtCmd.Output() {
 		.Ok(o) => {
 			if !o.IsSuccess() {
-				t.Fail("lin fmt --check failed on " + filePath + ":\n" + o.stdout + "\n" + o.stderr)
+				t.Fail("lin fmt --check failed on " + filePath + " (status=" + I64ToString(o.status) + "):\nstdout: " + o.stdout + "\nstderr: " + o.stderr)
 			}
 		}
 		.Err(e) => t.Fail("failed to run lin fmt: " + e.message)
@@ -156,7 +156,7 @@ fun VerifyGeneratedLinFile(t: ^testing.Test, linBin: String, filePath: String, c
 	match chkCmd.Output() {
 		.Ok(o) => {
 			if !o.IsSuccess() {
-				t.Fail("lin check --deny-warnings failed on " + filePath + ":\n" + o.stdout + "\n" + o.stderr)
+				t.Fail("lin check --deny-warnings failed on " + filePath + " (status=" + I64ToString(o.status) + "):\nstdout: " + o.stdout + "\nstderr: " + o.stderr)
 			}
 		}
 		.Err(e) => t.Fail("failed to run lin check: " + e.message)
