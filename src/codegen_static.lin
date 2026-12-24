@@ -2,9 +2,11 @@
 
 import std.strings
 
+const HEX_DIGITS: Slice[U8] = b"0123456789ABCDEF"
+
 /// Escapes a string value for embedding in a Lin double-quoted string literal.
 pub fun EscapeLinString(s: String) -> String {
-	let sb = StringBuilder.New()
+	let sb = StringBuilder.WithCapacity(s.Len())
 	var i: I64 = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
@@ -43,12 +45,11 @@ fun FormatConstIntVal(v: I64, ty: String) -> String {
 		let u = v as U64
 		return FormatU64Hex(u)
 	}
-	I64ToString(v)
+	v.ToString()
 }
 
 fun FormatU64Hex(u: U64) -> String {
-	let hex = "0123456789ABCDEF"
-	let sb = StringBuilder.New()
+	let sb = StringBuilder.WithCapacity(18)
 	sb.Append("0x")
 	var shift: I64 = 60
 	var started = false
@@ -56,47 +57,121 @@ fun FormatU64Hex(u: U64) -> String {
 		let nibble = (u >> shift as U64 & 0xF) as I64
 		if nibble != 0 || started || shift == 0 {
 			started = true
-			sb.AppendByte(hex.ByteAt(nibble))
+			sb.AppendByte(HEX_DIGITS[nibble])
 		}
 		shift -= 4
 	}
 	sb.Build()
 }
 
-/// Builds a map from raw C type names (records, named enums, typedefs) to emitted Lin type names.
+/// Allocates a unique Lin identifier based on `base`, appending `_2`, `_3`, ... on collisions.
+fun AllocUniqueName(emitted: Map[String, Bool], base: String) -> String {
+	if !emitted.Has(base) {
+		emitted.Set(base, true)
+		return base
+	}
+	var n: I64 = 2
+	for true {
+		let cand = base + "_" + n.ToString()
+		if !emitted.Has(cand) {
+			emitted.Set(cand, true)
+			return cand
+		}
+		n += 1
+	}
+	base
+}
+
+/// Allocates a unique identifier avoiding both `emitted` and `reserved` names.
+fun AllocUniqueNameAvoiding(emitted: Map[String, Bool], reserved: Map[String, Bool], base: String) -> String {
+	if !emitted.Has(base) && !reserved.Has(base) {
+		emitted.Set(base, true)
+		return base
+	}
+	var n: I64 = 2
+	for true {
+		let cand = base + "_" + n.ToString()
+		if !emitted.Has(cand) && !reserved.Has(cand) {
+			emitted.Set(cand, true)
+			return cand
+		}
+		n += 1
+	}
+	base
+}
+
+/// Returns true when a record should be emitted: user-visible records honor prefix filters,
+/// while synthetic anonymous nested records are always kept so enclosing layouts stay intact.
+fun ShouldIncludeRecordName(name: String, cfg: BindgenConfig) -> Bool {
+	if name.StartsWith("__anon_") { return true }
+	ShouldInclude(name, cfg)
+}
+
+/// Builds a map from raw C type names (records, named enums, typedefs) to unique emitted Lin type names.
 pub fun BuildKnownTypeMap(ir: HeaderIr, cfg: BindgenConfig) -> Map[String, String] {
-	let known: Map[String, String] = [:]
+	let estCount = ir.records.Len() + ir.enums.Len() + ir.typedefs.Len()
+	let known: Map[String, String] = Map[String, String].WithCapacity(estCount)
+	let used: Map[String, Bool] = Map[String, Bool].WithCapacity(estCount + 8)
+	if cfg.mode == .Dynamic {
+		used.Set("LoadError", true)
+		used.Set("Api", true)
+		used.Set("ERR_LIBRARY_NOT_FOUND", true)
+		used.Set("ERR_SYMBOL_NOT_FOUND", true)
+	}
 	for rec in ir.records {
 		if rec.name.Len() == 0 { continue }
-		if !ShouldInclude(rec.name, cfg) { continue }
-		known.Set(rec.name, RenameType(rec.name, cfg))
+		if !ShouldIncludeRecordName(rec.name, cfg) { continue }
+		if known.Has(rec.name) { continue }
+		let linName = AllocUniqueName(used, RenameType(rec.name, cfg))
+		known.Set(rec.name, linName)
 	}
 	for en in ir.enums {
 		if en.name.Len() == 0 { continue }
 		if !ShouldInclude(en.name, cfg) { continue }
-		if !known.Has(en.name) {
-			known.Set(en.name, RenameType(en.name, cfg))
-		}
+		if known.Has(en.name) { continue }
+		let linName = AllocUniqueName(used, RenameType(en.name, cfg))
+		known.Set(en.name, linName)
 	}
 	for td in ir.typedefs {
 		if td.name.Len() == 0 { continue }
 		if !ShouldInclude(td.name, cfg) { continue }
-		if !known.Has(td.name) {
-			known.Set(td.name, RenameType(td.name, cfg))
-		}
+		if known.Has(td.name) { continue }
+		let linName = AllocUniqueName(used, RenameType(td.name, cfg))
+		known.Set(td.name, linName)
 	}
 	known
 }
 
 /// Emits constants, enum constants, type aliases, opaque handles, structs, and unions into `sb`.
+/// Colliding renamed identifiers are deterministically disambiguated instead of silently dropped.
 pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, knownTypes: Map[String, String], emittedNames: Map[String, Bool]) {
+	let typeCount = ir.records.Len() + ir.enums.Len() + ir.typedefs.Len()
+	let reservedTypes: Map[String, Bool] = Map[String, Bool].WithCapacity(typeCount)
+	for rec in ir.records {
+		if rec.name.Len() > 0 && ShouldIncludeRecordName(rec.name, cfg) {
+			reservedTypes.Set(knownTypes.GetOr(rec.name, RenameType(rec.name, cfg)), true)
+		}
+	}
+	for en in ir.enums {
+		if en.name.Len() > 0 && ShouldInclude(en.name, cfg) {
+			reservedTypes.Set(knownTypes.GetOr(en.name, RenameType(en.name, cfg)), true)
+		}
+	}
+	for td in ir.typedefs {
+		if td.name.Len() > 0 && ShouldInclude(td.name, cfg) {
+			reservedTypes.Set(knownTypes.GetOr(td.name, RenameType(td.name, cfg)), true)
+		}
+	}
+	let seenConstRaw: Map[String, Bool] = Map[String, Bool].WithCapacity(ir.consts.Len())
+	let seenEnumRaw: Map[String, Bool] = Map[String, Bool].WithCapacity(ir.enums.Len() * 4)
+
 	// 1. #define constants
 	var wroteConsts = false
 	for c in ir.consts {
 		if c.name.Len() == 0 || !ShouldInclude(c.name, cfg) { continue }
-		let linName = RenameConst(c.name, cfg)
-		if emittedNames.Has(linName) { continue }
-		emittedNames.Set(linName, true)
+		if seenConstRaw.Has(c.name) { continue }
+		seenConstRaw.Set(c.name, true)
+		let linName = AllocUniqueNameAvoiding(emittedNames, reservedTypes, RenameConst(c.name, cfg))
 		match c.value {
 			.Int(v) => {
 				let ty = ConstIntType(v, c.isUnsigned, c.isU64)
@@ -123,25 +198,38 @@ pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, kno
 		sb.Append("\n")
 	}
 
-	// 2. Enums (type alias to I32 + constants)
+	// 2. Enums (type alias + constants)
 	for en in ir.enums {
 		var wroteEnumBlock = false
 		if en.name.Len() > 0 && ShouldInclude(en.name, cfg) {
-			let linName = RenameType(en.name, cfg)
+			let linName = knownTypes.GetOr(en.name, RenameType(en.name, cfg))
 			if !emittedNames.Has(linName) {
 				emittedNames.Set(linName, true)
+				var enumTy = "I32"
+				for item in en.items {
+					if item.isU64 || item.isUnsigned && item.value < 0 {
+						enumTy = "U64"
+						break
+					}
+					if item.value < -2147483648 || item.value > 2147483647 {
+						enumTy = "I64"
+					}
+				}
 				sb.Append("pub type ")
 				sb.Append(linName)
-				sb.Append(" = I32\n")
+				sb.Append(" = ")
+				sb.Append(enumTy)
+				sb.Append("\n")
 				wroteEnumBlock = true
 			}
 		}
 		for item in en.items {
 			if item.name.Len() == 0 || !ShouldInclude(item.name, cfg) { continue }
-			let itemName = RenameConst(item.name, cfg)
-			if emittedNames.Has(itemName) { continue }
-			emittedNames.Set(itemName, true)
-			let ty = ConstIntType(item.value, false, false)
+			let rawKey = en.name + "::" + item.name
+			if seenEnumRaw.Has(rawKey) { continue }
+			seenEnumRaw.Set(rawKey, true)
+			let itemName = AllocUniqueNameAvoiding(emittedNames, reservedTypes, RenameConst(item.name, cfg))
+			let ty = ConstIntType(item.value, item.isUnsigned, item.isU64)
 			sb.Append("pub const ")
 			sb.Append(itemName)
 			sb.Append(": ")
@@ -158,8 +246,8 @@ pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, kno
 
 	// 3. Structs, Unions, and Opaque handles
 	for rec in ir.records {
-		if rec.name.Len() == 0 || !ShouldInclude(rec.name, cfg) { continue }
-		let linName = RenameType(rec.name, cfg)
+		if rec.name.Len() == 0 || !ShouldIncludeRecordName(rec.name, cfg) { continue }
+		let linName = knownTypes.GetOr(rec.name, RenameType(rec.name, cfg))
 		if emittedNames.Has(linName) { continue }
 		emittedNames.Set(linName, true)
 
@@ -177,14 +265,15 @@ pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, kno
 		sb.Append("pub struct ")
 		sb.Append(linName)
 		sb.Append(" {\n")
-		let usedFields: Map[String, Bool] = [:]
+		let usedFields: Map[String, Bool] = Map[String, Bool].WithCapacity(rec.fields.Len())
 		var fi: I64 = 0
 		for f in rec.fields {
 			var fName = RenameField(f.name, cfg)
 			if usedFields.Has(fName) {
-				fName = fName + "_" + I64ToString(fi)
+				fName = AllocUniqueName(usedFields, fName)
+			} else {
+				usedFields.Set(fName, true)
 			}
-			usedFields.Set(fName, true)
 			let fTy = MapValueCType(*f.ty, knownTypes)
 			sb.Append("\tpub ")
 			sb.Append(fName)
@@ -200,7 +289,7 @@ pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, kno
 	var wroteTypedefs = false
 	for td in ir.typedefs {
 		if td.name.Len() == 0 || !ShouldInclude(td.name, cfg) { continue }
-		let linName = RenameType(td.name, cfg)
+		let linName = knownTypes.GetOr(td.name, RenameType(td.name, cfg))
 		if emittedNames.Has(linName) { continue }
 		let targetStr = MapCType(*td.target, false, knownTypes)
 		// Avoid self-alias cycle (`pub type Foo = Foo`)
@@ -226,13 +315,13 @@ pub struct MappedParam {
 
 /// Builds a deduplicated list of mapped parameters for a function declaration.
 pub fun BuildFuncParams(fn: CFuncDecl, knownTypes: Map[String, String], cfg: BindgenConfig) -> List[MappedParam] {
-	let out: List[MappedParam] = []
-	let used: Map[String, Bool] = [:]
+	let out: List[MappedParam] = List[MappedParam].WithCapacity(fn.params.Len())
+	let used: Map[String, Bool] = Map[String, Bool].WithCapacity(fn.params.Len())
 	var i: I64 = 0
 	for p in fn.params {
 		var pName = RenameParam(p.name, i, cfg)
 		if used.Has(pName) {
-			pName = pName + "_" + I64ToString(i)
+			pName = pName + "_" + i.ToString()
 		}
 		used.Set(pName, true)
 		let pTy = MapValueCType(*p.ty, knownTypes)
@@ -245,16 +334,17 @@ pub fun BuildFuncParams(fn: CFuncDecl, knownTypes: Map[String, String], cfg: Bin
 /// Generates static Lin FFI bindings (`@ReprC`, constants, `@Extern(...) fun ...`) from `ir`.
 pub fun GenerateStatic(ir: HeaderIr, cfg: BindgenConfig) -> String {
 	let knownTypes = BuildKnownTypeMap(ir, cfg)
-	let emittedNames: Map[String, Bool] = [:]
+	let emittedNames: Map[String, Bool] = Map[String, Bool].WithCapacity(ir.funcs.Len() + ir.records.Len())
 
-	let body = StringBuilder.New()
+	let body = StringBuilder.WithCapacity(ir.funcs.Len() * 96 + ir.records.Len() * 128 + 256)
 	EmitSharedDecls(body, ir, cfg, knownTypes, emittedNames)
 
+	let emittedCFuncs: Map[String, Bool] = [:]
 	for fn in ir.funcs {
 		if fn.name.Len() == 0 || !ShouldInclude(fn.name, cfg) { continue }
-		let linName = RenameFunc(fn.name, cfg)
-		if emittedNames.Has(linName) { continue }
-		emittedNames.Set(linName, true)
+		if emittedCFuncs.Has(fn.name) { continue }
+		emittedCFuncs.Set(fn.name, true)
+		let linName = AllocUniqueName(emittedNames, RenameFunc(fn.name, cfg))
 
 		body.Append("@Extern(\"")
 		body.Append(EscapeLinString(fn.name))
@@ -293,7 +383,7 @@ pub fun GenerateStatic(ir: HeaderIr, cfg: BindgenConfig) -> String {
 	}
 
 	let bodyStr = body.Build().TrimRight()
-	let out = StringBuilder.New()
+	let out = StringBuilder.WithCapacity(bodyStr.Len() + 64)
 	out.Append("//! Generated by bindgen (static mode).\n\n")
 	if bodyStr.Contains("ffi.") {
 		out.Append("import core.ffi\n\n")

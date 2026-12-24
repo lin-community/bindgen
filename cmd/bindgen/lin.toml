@@ -1,7 +1,8 @@
 [package]
 name = "bindgen_cli"
-version = "0.1.2"
+version = "0.1.4"
 entry = "main.lin"
+lin = ">=0.21.0"
 description = "CLI entrypoint for the bindgen C-to-Lin FFI binding generator."
 description_zh = "bindgen C 到 Lin FFI 绑定生成器的命令行入口。"
 license = "Apache-2.0"

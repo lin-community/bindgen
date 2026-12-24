@@ -3,6 +3,42 @@
 import std.process
 import std.strings
 
+@NoGC
+fun ParseJsonHex4(src: String, start: I64) -> ?I64 {
+	if start < 0 || start + 4 > src.Len() { return .None }
+	var v: I64 = 0
+	var i = start
+	for i < start + 4 {
+		let h = HexDigitVal(src.ByteAt(i))
+		if h < 0 { return .None }
+		v = v * 16 + h
+		i += 1
+	}
+	.Some(v)
+}
+
+fun AppendUtf8Codepoint(sb: StringBuilder, cpIn: I64) {
+	var cp = cpIn
+	if cp < 0 || cp > 0x10FFFF || cp >= 0xD800 && cp <= 0xDFFF {
+		cp = 0xFFFD
+	}
+	if cp < 0x80 {
+		sb.AppendByte(cp as U8)
+	} else if cp < 0x800 {
+		sb.AppendByte((0xC0 | cp >> 6) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	} else if cp < 0x10000 {
+		sb.AppendByte((0xE0 | cp >> 12) as U8)
+		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	} else {
+		sb.AppendByte((0xF0 | cp >> 18) as U8)
+		sb.AppendByte((0x80 | cp >> 12 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	}
+}
+
 // --- Minimal Full-Featured JSON Parser (supports floats, exponents, and Unicode escapes) ---
 
 struct AstJsonEntry {
@@ -59,7 +95,7 @@ def AstJsonParser {
 				if b == b'{' { return self.ParseObj() }
 				if b == b'-' || b >= b'0' && b <= b'9' { return self.ParseNum() }
 				if self.err == "" {
-					self.err = "unexpected byte in JSON at offset " + I64ToString(self.pos)
+					self.err = "unexpected byte in JSON at offset " + self.pos.ToString()
 				}
 				self.pos += 1
 				box AstJsonVal.Null
@@ -68,7 +104,7 @@ def AstJsonParser {
 	}
 
 	fun ParseNull(var self) -> ^AstJsonVal {
-		if self.pos + 4 <= self.src.Len() && self.src.Slice(self.pos, self.pos + 4) == "null" {
+		if self.pos + 4 <= self.src.Len() && self.src[self.pos..self.pos + 4] == "null" {
 			self.pos += 4
 		} else if self.err == "" {
 			self.err = "invalid null literal in JSON"
@@ -77,11 +113,11 @@ def AstJsonParser {
 	}
 
 	fun ParseBool(var self) -> ^AstJsonVal {
-		if self.pos + 4 <= self.src.Len() && self.src.Slice(self.pos, self.pos + 4) == "true" {
+		if self.pos + 4 <= self.src.Len() && self.src[self.pos..self.pos + 4] == "true" {
 			self.pos += 4
 			return box AstJsonVal.Bool(true)
 		}
-		if self.pos + 5 <= self.src.Len() && self.src.Slice(self.pos, self.pos + 5) == "false" {
+		if self.pos + 5 <= self.src.Len() && self.src[self.pos..self.pos + 5] == "false" {
 			self.pos += 5
 			return box AstJsonVal.Bool(false)
 		}
@@ -108,7 +144,7 @@ def AstJsonParser {
 				break
 			}
 		}
-		let raw = self.src.Slice(start, self.pos)
+		let raw = self.src[start..self.pos]
 		if isFloat { return box AstJsonVal.Num(raw) }
 		match ParseSignedDecimal(raw) {
 			.Some(v) => box AstJsonVal.Int(v)
@@ -150,15 +186,38 @@ def AstJsonParser {
 					sb.AppendByte(b'/')
 					self.pos += 1
 				} else if esc == b'u' && self.pos + 4 < n {
-					// Skip 4 hex digits; emit ASCII if < 0x80 else '?'
-					let hex = self.src.Slice(self.pos + 1, self.pos + 5)
-					let code = ParseCIntLiteral("0x" + hex) ?? 63
-					if code >= 0 && code < 128 {
-						sb.AppendByte(code as U8)
-					} else {
-						sb.AppendByte(b'?')
+					match ParseJsonHex4(self.src, self.pos + 1) {
+						.Some(cu) => {
+							self.pos += 5
+							var cp = cu
+							if cu >= 0xD800 && cu <= 0xDBFF {
+								if self.pos + 5 < n && self.src.ByteAt(self.pos) == b'\\' && self.src.ByteAt(self.pos + 1) == b'u' {
+									match ParseJsonHex4(self.src, self.pos + 2) {
+										.Some(lo) => {
+											if lo >= 0xDC00 && lo <= 0xDFFF {
+												cp = 0x10000 + (cu - 0xD800 << 10) + (lo - 0xDC00)
+												self.pos += 6
+											} else {
+												cp = 0xFFFD
+											}
+										}
+										.None => {
+											cp = 0xFFFD
+										}
+									}
+								} else {
+									cp = 0xFFFD
+								}
+							} else if cu >= 0xDC00 && cu <= 0xDFFF {
+								cp = 0xFFFD
+							}
+							AppendUtf8Codepoint(sb, cp)
+						}
+						.None => {
+							sb.AppendByte(b'?')
+							self.pos += 1
+						}
 					}
-					self.pos += 5
 				} else {
 					sb.AppendByte(esc)
 					self.pos += 1
@@ -225,7 +284,12 @@ def AstJsonParser {
 	}
 }
 
-fun ParseSignedDecimal(raw: String) -> ?I64 {
+struct ParsedDecimal {
+	value: I64
+	isUnsigned: Bool
+}
+
+fun ParseSignedDecimalEx(raw: String) -> ?ParsedDecimal {
 	let s = raw.Trim()
 	if s.Len() == 0 { return .None }
 	var neg = false
@@ -237,16 +301,32 @@ fun ParseSignedDecimal(raw: String) -> ?I64 {
 		start = 1
 	}
 	if start >= s.Len() { return .None }
+	let maxU64: U64 = 0xFFFFFFFFFFFFFFFF as U64
+	let i64MaxU: U64 = 0x7FFFFFFFFFFFFFFF as U64
+	let i64MinMag: U64 = 0x8000000000000000 as U64
 	var acc: U64 = 0
 	var i = start
 	for i < s.Len() {
 		let b = s.ByteAt(i)
 		if b < b'0' || b > b'9' { return .None }
-		acc = acc * 10 + (b - b'0') as U64
+		let d = (b - b'0') as U64
+		if acc > (maxU64 - d) / 10 as U64 { return .None }
+		acc = acc * 10 + d
 		i += 1
 	}
-	let v = acc as I64
-	.Some(if neg { 0 - v } else { v })
+	if neg {
+		if acc > i64MinMag { return .None }
+		let value = if acc == i64MinMag { -9223372036854775807 - 1 } else { 0 - acc as I64 }
+		return .Some(ParsedDecimal{ value: value; isUnsigned: false })
+	}
+	.Some(ParsedDecimal{ value: acc as I64; isUnsigned: acc > i64MaxU })
+}
+
+fun ParseSignedDecimal(raw: String) -> ?I64 {
+	match ParseSignedDecimalEx(raw) {
+		.Some(p) => .Some(p.value)
+		.None => .None
+	}
 }
 
 fun JsonGet(node: ^AstJsonVal, key: String) -> ?^AstJsonVal {
@@ -306,6 +386,7 @@ pub fun ParseClangQualType(qualType: String) -> ^CType {
 		recordIndex: [:]
 		noiseMacros: [:]
 		typedefMap: [:]
+		semanticErr: ""
 	}
 	let baseOpt = p.ParseBaseType()
 	let baseTy = match baseOpt {
@@ -338,23 +419,72 @@ fun ExtractClangReturnQualType(fnQualType: String) -> String {
 	// Note: for functions returning function pointers `void (*)(int) (double)`, fall back cleanly.
 	var i: I64 = 0
 	for i < fnQualType.Len() {
-		if fnQualType.ByteAt(i) == b'(' { return fnQualType.Slice(0, i).Trim() }
+		if fnQualType.ByteAt(i) == b'(' { return fnQualType[0..i].Trim() }
 		i += 1
 	}
 	fnQualType.Trim()
 }
 
-/// Extracts an integer constant value from a Clang `EnumConstantDecl` subtree (ConstantExpr / IntegerLiteral / UnaryOperator).
-fun ExtractClangIntExpr(node: ^AstJsonVal) -> ?I64 {
+struct ClangIntExpr {
+	found: Bool
+	overflow: Bool
+	value: I64
+	isUnsigned: Bool
+	isU64: Bool
+}
+
+fun MissingClangIntExpr() -> ClangIntExpr {
+	ClangIntExpr{
+		found: false
+		overflow: false
+		value: 0
+		isUnsigned: false
+		isU64: false
+	}
+}
+
+/// Extracts an integer constant value plus signedness info from a Clang `EnumConstantDecl` subtree.
+fun ExtractClangIntExpr(node: ^AstJsonVal) -> ClangIntExpr {
 	let kind = JsonGetStr(node, "kind")
+	let nodeType = match JsonGet(node, "type") {
+		.Some(tObj) => JsonGetStr(tObj, "qualType")
+		.None => ""
+	}
 	if kind == "ConstantExpr" || kind == "IntegerLiteral" {
 		let valStr = JsonGetStr(node, "value")
 		if valStr.Len() > 0 {
-			if let .Some(v) = ParseSignedDecimal(valStr) {
-				return .Some(v)
-			}
-			if let .Some(v) = ParseCIntLiteral(valStr) {
-				return .Some(v)
+			match ParseSignedDecimalEx(valStr) {
+				.Some(p) => {
+					let sigUnsigned = nodeType.Contains("unsigned") || nodeType.Contains("Uint") || nodeType.Contains("uint")
+					let sigU64 = nodeType.Contains("unsigned long long") || nodeType.Contains("uint64_t") || nodeType.Contains("Uint64")
+					let uns = p.isUnsigned || sigUnsigned
+					return ClangIntExpr{
+						found: true
+						overflow: false
+						value: p.value
+						isUnsigned: uns
+						isU64: uns && (p.isUnsigned || sigU64)
+					}
+				}
+				.None => {
+					if let .Some(v) = ParseCIntLiteral(valStr) {
+						let huge = v < 0
+						return ClangIntExpr{
+							found: true
+							overflow: false
+							value: v
+							isUnsigned: huge || nodeType.Contains("unsigned")
+							isU64: huge || nodeType.Contains("unsigned long long")
+						}
+					}
+					return ClangIntExpr{
+						found: false
+						overflow: true
+						value: 0
+						isUnsigned: false
+						isU64: false
+					}
+				}
 			}
 		}
 	}
@@ -362,20 +492,45 @@ fun ExtractClangIntExpr(node: ^AstJsonVal) -> ?I64 {
 		let op = JsonGetStr(node, "opcode")
 		let inner = JsonGetArr(node, "inner")
 		if inner.Len() > 0 {
-			if let .Some(sub) = ExtractClangIntExpr(inner[0]) {
-				if op == "-" { return .Some(0 - sub) }
-				if op == "~" { return .Some(~sub) }
-				if op == "+" { return .Some(sub) }
+			let sub = ExtractClangIntExpr(inner[0])
+			if sub.overflow { return sub }
+			if sub.found {
+				if op == "-" {
+					return ClangIntExpr{
+						found: true
+						overflow: false
+						value: 0 - sub.value
+						isUnsigned: false
+						isU64: false
+					}
+				}
+				if op == "~" {
+					return ClangIntExpr{
+						found: true
+						overflow: false
+						value: ~sub.value
+						isUnsigned: sub.isUnsigned
+						isU64: sub.isU64
+					}
+				}
+				if op == "+" {
+					return ClangIntExpr{
+						found: true
+						overflow: false
+						value: sub.value
+						isUnsigned: sub.isUnsigned
+						isU64: sub.isU64
+					}
+				}
 			}
 		}
 	}
 	let inner = JsonGetArr(node, "inner")
 	for child in inner {
-		if let .Some(v) = ExtractClangIntExpr(child) {
-			return .Some(v)
-		}
+		let r = ExtractClangIntExpr(child)
+		if r.found || r.overflow { return r }
 	}
-	.None
+	MissingClangIntExpr()
 }
 
 // --- Clang AST Walker ---
@@ -383,6 +538,7 @@ fun ExtractClangIntExpr(node: ^AstJsonVal) -> ?I64 {
 struct ClangAstWalker {
 	ir: HeaderIr
 	recordIndex: Map[String, I64]
+	err: String
 }
 
 def ClangAstWalker {
@@ -397,6 +553,142 @@ def ClangAstWalker {
 		let idx = self.ir.records.Len()
 		self.ir.records.Push(rec)
 		self.recordIndex.Set(rec.name, idx)
+	}
+
+	fun AllocAnonRecordName(self) -> String {
+		var name = "__anon_" + self.ir.records.Len().ToString()
+		for self.recordIndex.Has(name) {
+			name = name + "_"
+		}
+		name
+	}
+
+	fun UniqueFieldName(self, fields: List[CField], base: String) -> String {
+		var name = base
+		var dup = true
+		for dup {
+			dup = false
+			for existing in fields {
+				if existing.name == name {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				name = name + "_"
+			}
+		}
+		name
+	}
+
+	fun ParseAnonFieldType(var self, qType: String, anonName: String) -> ^CType {
+		let t = qType.Trim()
+		var body = t
+		var ptrCount: I64 = 0
+		for body.Len() > 0 {
+			let b = body.ByteAt(body.Len() - 1)
+			if b == b'*' {
+				ptrCount += 1
+				body = body[0..body.Len() - 1].TrimRight()
+			} else {
+				break
+			}
+		}
+		let dims: List[I64] = []
+		for body.Len() > 0 && body.ByteAt(body.Len() - 1) == b']' {
+			var lb = body.Len() - 2
+			for lb >= 0 && body.ByteAt(lb) != b'[' {
+				lb -= 1
+			}
+			if lb < 0 { break }
+			let dimStr = body[lb + 1..body.Len() - 1].Trim()
+			dims.Push(match ParseCIntLiteral(dimStr) {
+				.Some(v) => v
+				.None => {
+					if self.err.Len() == 0 {
+						self.err = "invalid array dimension in anonymous record: " + dimStr
+					}
+					0
+				}
+			})
+			body = body[0..lb].TrimRight()
+		}
+		var ty: ^CType = box CType.Named(anonName)
+		var di: I64 = 0
+		for di < dims.Len() {
+			ty = box CType.Array(ty, dims[di])
+			di += 1
+		}
+		var pi: I64 = 0
+		for pi < ptrCount {
+			ty = box CType.Pointer(ty)
+			pi += 1
+		}
+		ty
+	}
+
+	fun ParseRecordNode(var self, node: ^AstJsonVal) -> String {
+		let tagUsed = JsonGetStr(node, "tagUsed")
+		let isUnion = tagUsed == "union"
+		let rawName = JsonGetStr(node, "name")
+		let isAnon = rawName.Len() == 0
+		let name = if isAnon { self.AllocAnonRecordName() } else { rawName }
+		let complete = JsonGetBool(node, "completeDefinition")
+		if !complete {
+			if !isAnon {
+				self.RegisterRecord(CRecord{
+					name: name
+					isUnion: isUnion
+					isOpaque: true
+					fields: []
+				})
+			}
+			return name
+		}
+		let fields: List[CField] = []
+		var hasBitfields = false
+		var pendingAnon = ""
+		for child in JsonGetArr(node, "inner") {
+			let childKind = JsonGetStr(child, "kind")
+			if childKind == "RecordDecl" {
+				if JsonGetBool(child, "isImplicit") { continue }
+				let nestedName = self.ParseRecordNode(child)
+				if JsonGetStr(child, "name").Len() == 0 {
+					pendingAnon = nestedName
+				}
+				continue
+			}
+			if childKind != "FieldDecl" { continue }
+			if JsonGetBool(child, "isBitfield") || JsonGet(child, "bitWidth") != .None {
+				hasBitfields = true
+				pendingAnon = ""
+				continue
+			}
+			let fName = JsonGetStr(child, "name")
+			let qType = match JsonGet(child, "type") {
+				.Some(tObj) => JsonGetStr(tObj, "qualType")
+				.None => ""
+			}
+			if pendingAnon.Len() > 0 {
+				var useName = fName
+				if useName.Len() == 0 {
+					useName = self.UniqueFieldName(fields, "anon" + fields.Len().ToString())
+				}
+				fields.Push(CField{ name: useName; ty: self.ParseAnonFieldType(qType, pendingAnon) })
+				pendingAnon = ""
+				continue
+			}
+			if fName.Len() > 0 && qType.Len() > 0 {
+				fields.Push(CField{ name: fName; ty: ParseClangQualType(qType) })
+			}
+		}
+		self.RegisterRecord(CRecord{
+			name: name
+			isUnion: isUnion
+			isOpaque: hasBitfields
+			fields: fields
+		})
+		name
 	}
 
 	fun WalkNodes(var self, nodes: List[^AstJsonVal]) {
@@ -415,39 +707,7 @@ def ClangAstWalker {
 		}
 
 		if kind == "RecordDecl" {
-			let tagUsed = JsonGetStr(node, "tagUsed")
-			let isUnion = tagUsed == "union"
-			let name = JsonGetStr(node, "name")
-			let complete = JsonGetBool(node, "completeDefinition")
-			if name.Len() == 0 { return }
-			if !complete {
-				self.RegisterRecord(CRecord{
-					name: name
-					isUnion: isUnion
-					isOpaque: true
-					fields: []
-				})
-				return
-			}
-			let fields: List[CField] = []
-			for child in JsonGetArr(node, "inner") {
-				if JsonGetStr(child, "kind") == "FieldDecl" {
-					let fName = JsonGetStr(child, "name")
-					let qType = match JsonGet(child, "type") {
-						.Some(tObj) => JsonGetStr(tObj, "qualType")
-						.None => ""
-					}
-					if fName.Len() > 0 && qType.Len() > 0 {
-						fields.Push(CField{ name: fName; ty: ParseClangQualType(qType) })
-					}
-				}
-			}
-			self.RegisterRecord(CRecord{
-				name: name
-				isUnion: isUnion
-				isOpaque: false
-				fields: fields
-			})
+			_ = self.ParseRecordNode(node)
 			return
 		}
 
@@ -455,15 +715,47 @@ def ClangAstWalker {
 			let name = JsonGetStr(node, "name")
 			let items: List[CEnumItem] = []
 			var nextVal: I64 = 0
+			var nextUnsigned = false
+			var nextU64 = false
+			var havePrev = false
+			var prevName = ""
 			for child in JsonGetArr(node, "inner") {
 				if JsonGetStr(child, "kind") == "EnumConstantDecl" {
 					let itemName = JsonGetStr(child, "name")
-					if let .Some(explicit) = ExtractClangIntExpr(child) {
-						nextVal = explicit
+					let res = ExtractClangIntExpr(child)
+					if res.overflow {
+						if self.err.Len() == 0 {
+							self.err = "enum constant `" + itemName + "` overflows 64-bit integer range"
+						}
+						nextVal = 0
+						nextUnsigned = false
+						nextU64 = false
+						havePrev = false
+					} else if res.found {
+						nextVal = res.value
+						nextUnsigned = res.isUnsigned
+						nextU64 = res.isU64
+						havePrev = false
+					} else if havePrev {
+						let alreadyMax = nextUnsigned && nextVal == -1 || nextVal == 9223372036854775807
+						if alreadyMax {
+							if self.err.Len() == 0 {
+								self.err = "enum constant `" + itemName + "` overflows 64-bit integer range after `" + prevName + "`"
+							}
+							nextVal = 0
+						} else {
+							nextVal += 1
+						}
 					}
 					if itemName.Len() > 0 {
-						items.Push(CEnumItem{ name: itemName; value: nextVal })
-						nextVal += 1
+						items.Push(CEnumItem{
+							name: itemName
+							value: nextVal
+							isUnsigned: nextUnsigned
+							isU64: nextU64
+						})
+						havePrev = true
+						prevName = itemName
 					}
 				}
 			}
@@ -537,8 +829,12 @@ pub fun ParseClangAstJson(jsonText: String) -> HeaderIr ! BindgenError {
 	var p = AstJsonParser{ src: jsonText; pos: 0; err: "" }
 	let root = p.ParseVal()
 	if p.err.Len() > 0 { return .Err(BindgenError.New("clang-json", p.err)) }
-	var walker = ClangAstWalker{ ir: HeaderIr.New(); recordIndex: [:] }
+	var walker = ClangAstWalker{ ir: HeaderIr.New(); recordIndex: [:]; err: "" }
 	walker.WalkNode(root)
+	if walker.err.Len() > 0 {
+		return .Err(BindgenError.New("clang-json", walker.err))
+	}
+	PropagateOpaqueRecords(walker.ir)
 	.Ok(walker.ir)
 }
 
@@ -559,7 +855,7 @@ pub fun RunClangAstDump(headerPath: String, extraArgs: List[String]) -> HeaderIr
 		}
 	}
 	if !out.IsSuccess() {
-		return .Err(BindgenError.New("clang", "clang exited with status " + I64ToString(out.status) + ": " + out.stderr))
+		return .Err(BindgenError.New("clang", "clang exited with status " + out.status.ToString() + ": " + out.stderr))
 	}
 	ParseClangAstJson(out.stdout)
 }
