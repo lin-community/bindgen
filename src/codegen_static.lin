@@ -45,7 +45,7 @@ fun FormatConstIntVal(v: I64, ty: String) -> String {
 		let u = v as U64
 		return FormatU64Hex(u)
 	}
-	I64ToString(v)
+	v.ToString()
 }
 
 fun FormatU64Hex(u: U64) -> String {
@@ -72,7 +72,7 @@ fun AllocUniqueName(emitted: Map[String, Bool], base: String) -> String {
 	}
 	var n: I64 = 2
 	for true {
-		let cand = base + "_" + I64ToString(n)
+		let cand = base + "_" + n.ToString()
 		if !emitted.Has(cand) {
 			emitted.Set(cand, true)
 			return cand
@@ -90,7 +90,7 @@ fun AllocUniqueNameAvoiding(emitted: Map[String, Bool], reserved: Map[String, Bo
 	}
 	var n: I64 = 2
 	for true {
-		let cand = base + "_" + I64ToString(n)
+		let cand = base + "_" + n.ToString()
 		if !emitted.Has(cand) && !reserved.Has(cand) {
 			emitted.Set(cand, true)
 			return cand
@@ -321,7 +321,7 @@ pub fun BuildFuncParams(fn: CFuncDecl, knownTypes: Map[String, String], cfg: Bin
 	for p in fn.params {
 		var pName = RenameParam(p.name, i, cfg)
 		if used.Has(pName) {
-			pName = pName + "_" + I64ToString(i)
+			pName = pName + "_" + i.ToString()
 		}
 		used.Set(pName, true)
 		let pTy = MapValueCType(*p.ty, knownTypes)

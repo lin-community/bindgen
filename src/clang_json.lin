@@ -95,7 +95,7 @@ def AstJsonParser {
 				if b == b'{' { return self.ParseObj() }
 				if b == b'-' || b >= b'0' && b <= b'9' { return self.ParseNum() }
 				if self.err == "" {
-					self.err = "unexpected byte in JSON at offset " + I64ToString(self.pos)
+					self.err = "unexpected byte in JSON at offset " + self.pos.ToString()
 				}
 				self.pos += 1
 				box AstJsonVal.Null
@@ -556,7 +556,7 @@ def ClangAstWalker {
 	}
 
 	fun AllocAnonRecordName(self) -> String {
-		var name = "__anon_" + I64ToString(self.ir.records.Len())
+		var name = "__anon_" + self.ir.records.Len().ToString()
 		for self.recordIndex.Has(name) {
 			name = name + "_"
 		}
@@ -672,7 +672,7 @@ def ClangAstWalker {
 			if pendingAnon.Len() > 0 {
 				var useName = fName
 				if useName.Len() == 0 {
-					useName = self.UniqueFieldName(fields, "anon" + I64ToString(fields.Len()))
+					useName = self.UniqueFieldName(fields, "anon" + fields.Len().ToString())
 				}
 				fields.Push(CField{ name: useName; ty: self.ParseAnonFieldType(qType, pendingAnon) })
 				pendingAnon = ""
@@ -855,7 +855,7 @@ pub fun RunClangAstDump(headerPath: String, extraArgs: List[String]) -> HeaderIr
 		}
 	}
 	if !out.IsSuccess() {
-		return .Err(BindgenError.New("clang", "clang exited with status " + I64ToString(out.status) + ": " + out.stderr))
+		return .Err(BindgenError.New("clang", "clang exited with status " + out.status.ToString() + ": " + out.stderr))
 	}
 	ParseClangAstJson(out.stdout)
 }

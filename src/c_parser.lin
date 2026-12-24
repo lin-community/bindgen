@@ -1651,7 +1651,7 @@ fun LexC(src: String) -> List[CTok] {
 			if i < n && src.ByteAt(i) == b'\'' {
 				i += 1
 			}
-			toks.Push(CTok{ kind: .IntLit; text: I64ToString(ch); intVal: ch })
+			toks.Push(CTok{ kind: .IntLit; text: ch.ToString(); intVal: ch })
 			continue
 		}
 		if IsIdentStart(b) {
@@ -2347,7 +2347,7 @@ def CParser {
 					// A nested record with bitfields makes the enclosing layout unpredictable too.
 					hasBitfields = true
 				}
-				var anonName = "__anon_" + I64ToString(self.ir.records.Len())
+				var anonName = "__anon_" + self.ir.records.Len().ToString()
 				for self.recordIndex.Has(anonName) {
 					anonName = anonName + "_"
 				}
@@ -2360,7 +2360,7 @@ def CParser {
 				let innerBase = box CType.Named(anonName)
 				if self.IsSym(";") {
 					self.pos += 1
-					var fieldName = "anon" + I64ToString(fields.Len())
+					var fieldName = "anon" + fields.Len().ToString()
 					var stillDup = true
 					for stillDup {
 						stillDup = false

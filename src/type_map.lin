@@ -190,7 +190,7 @@ pub fun RenameField(cName: String, cfg: BindgenConfig) -> String {
 
 /// Renames a C function parameter name to a valid Lin parameter identifier.
 pub fun RenameParam(cName: String, index: I64, cfg: BindgenConfig) -> String {
-	let fallback = "arg" + I64ToString(index)
+	let fallback = "arg" + index.ToString()
 	if cName.Len() == 0 { return fallback }
 	match cfg.rename {
 		.Pascal => ToCamelCase(cName)
@@ -268,7 +268,7 @@ pub fun MapCType(ty: CType, isReturn: Bool, knownTypes: Map[String, String]) -> 
 			if len <= 0 {
 				"?*" + mappedElem
 			} else {
-				"Array[" + mappedElem + ", " + I64ToString(len) + "]"
+				"Array[" + mappedElem + ", " + len.ToString() + "]"
 			}
 		}
 		.Named(rawName) => {
