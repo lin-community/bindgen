@@ -59,12 +59,13 @@ pub fun ShouldInclude(name: String, cfg: BindgenConfig) -> Bool {
 pub fun StripPrefix(name: String, cfg: BindgenConfig) -> String {
 	for p in cfg.stripPrefixes {
 		if p.Len() > 0 && name.StartsWith(p) && name.Len() > p.Len() {
-			return name.Slice(p.Len(), name.Len())
+			return name[p.Len()..name.Len()]
 		}
 	}
 	name
 }
 
+@NoGC
 fun IsAllUpperAscii(s: String) -> Bool {
 	var hasAlpha = false
 	var i: I64 = 0
@@ -79,11 +80,13 @@ fun IsAllUpperAscii(s: String) -> Bool {
 	hasAlpha
 }
 
+@NoGC
 fun ToUpperAsciiByte(b: U8) -> U8 {
 	if b >= b'a' && b <= b'z' { return b - 32 }
 	b
 }
 
+@NoGC
 fun ToLowerAsciiByte(b: U8) -> U8 {
 	if b >= b'A' && b <= b'Z' { return b + 32 }
 	b
@@ -91,7 +94,7 @@ fun ToLowerAsciiByte(b: U8) -> U8 {
 
 /// Converts a C identifier (snake_case, SCREAMING_SNAKE, camelCase, or PascalCase) to `PascalCase`.
 pub fun ToPascalCase(raw: String) -> String {
-	let sb = StringBuilder.New()
+	let sb = StringBuilder.WithCapacity(raw.Len())
 	var i: I64 = 0
 	let n = raw.Len()
 	for i < n {
@@ -103,7 +106,7 @@ pub fun ToPascalCase(raw: String) -> String {
 		for i < n && raw.ByteAt(i) != b'_' {
 			i += 1
 		}
-		let seg = raw.Slice(start, i)
+		let seg = raw[start..i]
 		let allUpper = IsAllUpperAscii(seg)
 		var j: I64 = 0
 		for j < seg.Len() {
@@ -127,17 +130,17 @@ pub fun ToPascalCase(raw: String) -> String {
 pub fun ToCamelCase(raw: String) -> String {
 	let pascal = ToPascalCase(raw)
 	if pascal.Len() == 0 { return "item" }
-	let sb = StringBuilder.New()
+	let sb = StringBuilder.WithCapacity(pascal.Len())
 	sb.AppendByte(ToLowerAsciiByte(pascal.ByteAt(0)))
 	if pascal.Len() > 1 {
-		sb.Append(pascal.Slice(1, pascal.Len()))
+		sb.Append(pascal[1..pascal.Len()])
 	}
 	SanitizeIdent(sb.Build(), "item")
 }
 
 /// Converts a library name (e.g. `"zstd"` or `"SDL3"`) to `SCREAMING_SNAKE_CASE` for env vars.
 pub fun ToUpperSnake(raw: String) -> String {
-	let sb = StringBuilder.New()
+	let sb = StringBuilder.WithCapacity(raw.Len())
 	var i: I64 = 0
 	for i < raw.Len() {
 		let b = raw.ByteAt(i)
@@ -187,7 +190,7 @@ pub fun RenameField(cName: String, cfg: BindgenConfig) -> String {
 
 /// Renames a C function parameter name to a valid Lin parameter identifier.
 pub fun RenameParam(cName: String, index: I64, cfg: BindgenConfig) -> String {
-	let fallback = "arg" + I64ToString(index)
+	let fallback = "arg" + index.ToString()
 	if cName.Len() == 0 { return fallback }
 	match cfg.rename {
 		.Pascal => ToCamelCase(cName)
@@ -219,7 +222,7 @@ pub fun MapBuiltinCTypeName(name: String) -> ?String {
 	}
 }
 
-/// Converts a `CType` into its Lin `std.ffi`-compatible type spelling.
+/// Converts a `CType` into its Lin `core.ffi`-compatible type spelling.
 ///
 /// `knownTypes` maps raw C type names (structs, unions, enums, typedefs) to their emitted Lin type names.
 pub fun MapCType(ty: CType, isReturn: Bool, knownTypes: Map[String, String]) -> String {
@@ -251,6 +254,7 @@ pub fun MapCType(ty: CType, isReturn: Bool, knownTypes: Map[String, String]) -> 
 		.UIntPtr => "USize"
 		.Float => "F32"
 		.Double => "F64"
+		.LongDouble => "ffi.CVoid"
 		.Pointer(inner) => {
 			let innerTy = *inner
 			match innerTy {
@@ -264,7 +268,7 @@ pub fun MapCType(ty: CType, isReturn: Bool, knownTypes: Map[String, String]) -> 
 			if len <= 0 {
 				"?*" + mappedElem
 			} else {
-				"Array[" + mappedElem + ", " + I64ToString(len) + "]"
+				"Array[" + mappedElem + ", " + len.ToString() + "]"
 			}
 		}
 		.Named(rawName) => {
@@ -319,4 +323,25 @@ pub fun MapValueCType(ty: CType, knownTypes: Map[String, String]) -> String {
 	let mapped = MapCType(ty, false, knownTypes)
 	if mapped == "ffi.CVoid" { return "?*ffi.CVoid" }
 	mapped
+}
+
+/// Returns a non-empty label if `ty` contains a C type that bindgen cannot safely map to a Lin ABI type.
+pub fun UnsupportedTypeReason(ty: CType) -> String {
+	match ty {
+		.LongDouble => "long double"
+		.Pointer(inner) => UnsupportedTypeReason(*inner)
+		.Array(elem, _) => UnsupportedTypeReason(*elem)
+		.FuncPtr(ret, params) => {
+			let r = UnsupportedTypeReason(*ret)
+			if r != "" { return r }
+			var i: I64 = 0
+			for i < params.Len() {
+				let pr = UnsupportedTypeReason(*params[i])
+				if pr != "" { return pr }
+				i += 1
+			}
+			""
+		}
+		_ => ""
+	}
 }

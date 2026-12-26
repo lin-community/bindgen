@@ -395,3 +395,225 @@ fun TestCParserFuncMacrosVariadicPasteAndConditionals(t: ^testing.Test) {
 	t.Equal(editor.fields.Len(), 1)
 	t.Equal(editor.fields[0].name, "CreateModel")
 }
+
+@Test
+fun TestCIntLiteralOverflowAndCEscapes(t: ^testing.Test) {
+	t.Assert(ParseCIntLiteral("18446744073709551615") == .Some(-1))
+	t.Assert(ParseCIntLiteral("18446744073709551616") == .None)
+	t.Assert(ParseCIntLiteral("0xFFFFFFFFFFFFFFFF") == .Some(-1))
+	t.Assert(ParseCIntLiteral("0x10000000000000000") == .None)
+	t.Assert(ParseCIntLiteral("0xFFFFFFFFFFFFFFFFULL") == .Some(-1))
+	t.Assert(ParseCIntLiteral("01777777777777777777777") == .Some(-1))
+	t.Assert(ParseCIntLiteral("02000000000000000000000") == .None)
+	t.Assert(ParseCIntLiteral("0b1111111111111111111111111111111111111111111111111111111111111111") == .Some(-1))
+	t.Assert(ParseCIntLiteral("0b11111111111111111111111111111111111111111111111111111111111111111") == .None)
+	t.Assert(ParseCIntLiteral("42UL") == .Some(42))
+	t.Assert(ParseCIntLiteral("notanumber") == .None)
+
+	let hdr = """
+		#define CH_FF '\\xFF'
+		#define CH_A '\\a'
+		#define CH_OCT '\\101'
+		#define STR_FF "\\xFF\\x41\\n"
+		"""
+	let ir = match ParseCHeader(hdr) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ParseCHeader failed: " + e.ToString())
+			return
+		}
+	}
+	let vals: Map[String, I64] = [:]
+	let strs: Map[String, String] = [:]
+	for c in ir.consts {
+		match c.value {
+			.Int(v) => vals.Set(c.name, v)
+			.Str(sv) => strs.Set(c.name, sv)
+		}
+	}
+	t.Equal(vals.Get("CH_FF") ?? -1, 255)
+	t.Equal(vals.Get("CH_A") ?? -1, 7)
+	t.Equal(vals.Get("CH_OCT") ?? -1, 65)
+	let strFF = strs.Get("STR_FF") ?? ""
+	t.Equal(strFF.Len(), 3)
+	t.Equal(strFF.ByteAt(0) as I64, 255)
+	t.Equal(strFF.ByteAt(1) as I64, 65)
+	t.Equal(strFF.ByteAt(2) as I64, 10)
+}
+
+@Test
+fun TestLongDoubleBitfieldsAndAnonymousUnionLayout(t: ^testing.Test) {
+	let hdr = """
+		struct LongDoubleHolder { long double v; };
+		typedef struct Bits {
+			unsigned a : 3;
+			unsigned b : 5;
+			int c;
+		} Bits;
+		typedef struct AnonLayout {
+			int tag;
+			union {
+				int i;
+				float f;
+			};
+			int tail;
+		} AnonLayout;
+		typedef struct OuterInlineBits {
+			struct { unsigned f : 1; } inner;
+		} OuterInlineBits;
+		typedef struct OuterAnonBitUnion {
+			union { unsigned a : 1; int b; };
+			int z;
+		} OuterAnonBitUnion;
+		typedef struct ContainsBits {
+			int x;
+			Bits nested;
+			int y;
+		} ContainsBits;
+		"""
+	let ir = match ParseCHeader(hdr) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ParseCHeader failed: " + e.ToString())
+			return
+		}
+	}
+	var foundLD = false
+	var foundBits = false
+	var foundAnon = false
+	var foundAnonUnion = false
+	var foundOuterInlineBits = false
+	var foundOuterAnonBitUnion = false
+	var foundContainsBits = false
+	for rec in ir.records {
+		if rec.name == "LongDoubleHolder" {
+			foundLD = true
+			t.Equal(rec.fields.Len(), 1)
+			match *rec.fields[0].ty {
+				.LongDouble => {}
+				_ => t.Fail("long double should map to CType.LongDouble")
+			}
+		}
+		if rec.name == "Bits" {
+			foundBits = true
+			t.Assert(rec.isOpaque, "bitfield struct must be opaque to avoid wrong @ReprC layout")
+		}
+		if rec.name == "AnonLayout" {
+			foundAnon = true
+			t.Equal(rec.fields.Len(), 3)
+			t.Equal(rec.fields[0].name, "tag")
+			t.Equal(rec.fields[2].name, "tail")
+			match *rec.fields[1].ty {
+				.Named(n) => {
+					t.Assert(n.StartsWith("__anon_"), "anonymous union field must point at synthetic record")
+				}
+				_ => t.Fail("anonymous union field must be synthetic named record")
+			}
+		}
+		if rec.name == "OuterInlineBits" {
+			foundOuterInlineBits = true
+			t.Assert(rec.isOpaque, "enclosing record of bitfield nested struct must be opaque")
+		}
+		if rec.name == "OuterAnonBitUnion" {
+			foundOuterAnonBitUnion = true
+			t.Assert(rec.isOpaque, "enclosing record of bitfield anonymous union must be opaque")
+		}
+		if rec.name == "ContainsBits" {
+			foundContainsBits = true
+			t.Assert(rec.isOpaque, "record embedding an opaque bitfield struct by value must be opaque")
+		}
+		if rec.name.StartsWith("__anon_") && rec.isUnion && rec.fields.Len() == 2 && rec.fields[0].name == "i" {
+			foundAnonUnion = true
+			t.Equal(rec.fields[0].name, "i")
+			t.Equal(rec.fields[1].name, "f")
+		}
+	}
+	t.Assert(foundLD && foundBits && foundAnon && foundAnonUnion && foundOuterInlineBits && foundOuterAnonBitUnion && foundContainsBits)
+
+	// long double must be rejected by the high-level API instead of silently becoming F64.
+	var cfg = BindgenConfig.Default()
+	let res = GenerateFromHeader(hdr, cfg)
+	match res {
+		.Ok(_) => t.Error("expected unsupported long double error")
+		.Err(e) => t.Assert(e.message.Contains("long double"))
+	}
+}
+
+@Test
+fun TestHugeEnumAndMacroOverflowErrors(t: ^testing.Test) {
+	let validHdr = "enum E { A = 1, BIG = 18446744073709551615, HEX = 0xFFFFFFFFFFFFFFFFULL };"
+	let ir = match ParseCHeader(validHdr) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ParseCHeader failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(ir.enums.Len(), 1)
+	t.Equal(ir.enums[0].items.Len(), 3)
+	t.Equal(ir.enums[0].items[0].value, 1)
+	t.Assert(!ir.enums[0].items[0].isUnsigned && !ir.enums[0].items[0].isU64)
+	t.Equal(ir.enums[0].items[1].value, -1)
+	t.Assert(ir.enums[0].items[1].isUnsigned && ir.enums[0].items[1].isU64)
+	t.Equal(ir.enums[0].items[2].value, -1)
+	t.Assert(ir.enums[0].items[2].isUnsigned && ir.enums[0].items[2].isU64)
+
+	var cfg = BindgenConfig.Default()
+	cfg.mode = .Static
+	let out = match GenerateFromHeader(validHdr, cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(out.Contains("pub type E = U64"))
+	t.Assert(out.Contains("pub const A: I32 = 1"))
+	t.Assert(out.Contains("pub const BIG: U64 = 0xFFFFFFFFFFFFFFFF"))
+	t.Assert(out.Contains("pub const HEX: U64 = 0xFFFFFFFFFFFFFFFF"))
+
+	// Explicit enum overflow must be an error, not a silently retained/zero value.
+	match ParseCHeader("enum E { A = 1, OVER = 18446744073709551616, NEXT };") {
+		.Ok(_) => t.Error("expected enum overflow error")
+		.Err(e) => t.Assert(e.message.Contains("overflow"))
+	}
+	// Implicit auto-increment past U64 max must also be an error.
+	match ParseCHeader("enum E { BIG = 18446744073709551615, NEXT };") {
+		.Ok(_) => t.Error("expected implicit enum increment overflow error")
+		.Err(e) => t.Assert(e.message.Contains("overflow"))
+	}
+	// Huge #define overflow must be reported, not silently dropped.
+	match ParseCHeader("#define BIG_OVER 18446744073709551616\n") {
+		.Ok(_) => t.Error("expected macro overflow error")
+		.Err(e) => t.Assert(e.message.Contains("overflow"))
+	}
+	match ParseCHeader("static const unsigned long long X = 18446744073709551616;\n") {
+		.Ok(_) => t.Error("expected static const overflow error")
+		.Err(e) => t.Assert(e.message.Contains("overflow"))
+	}
+	// Valid U64-max #define still parses as U64.
+	let okMacro = match GenerateFromHeader("#define BIG_OK 18446744073709551615\n", cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(okMacro.Contains("pub const BIG_OK: U64 = 0xFFFFFFFFFFFFFFFF"))
+}
+
+@Test
+fun TestInvalidArrayDimensionsRejected(t: ^testing.Test) {
+	match ParseCHeader("typedef struct BadArr { int x[1 +]; } BadArr;\n") {
+		.Ok(_) => t.Error("expected malformed array dimension error")
+		.Err(e) => t.Assert(e.message.Contains("array dimension"))
+	}
+	match ParseCHeader("typedef struct BadArr { int x[UNKNOWN_DIM]; } BadArr;\n") {
+		.Ok(_) => t.Error("expected unresolved array dimension error")
+		.Err(e) => t.Assert(e.message.Contains("array dimension"))
+	}
+	match ParseCHeader("typedef struct GoodArr { int x[2 + 2]; } GoodArr;\n") {
+		.Ok(ir) => t.Equal(ir.records[0].fields.Len(), 1)
+		.Err(e) => t.Fail("valid array dimension rejected: " + e.ToString())
+	}
+}
