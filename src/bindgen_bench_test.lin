@@ -14,7 +14,7 @@ fun BenchBindgenHeaderSource() -> String {
 	sb.Append("#define BENCH_FLAG_WRITE (1 << 1)\n")
 	sb.Append("#define BENCH_FLAG_RW (BENCH_FLAG_READ | BENCH_FLAG_WRITE)\n")
 	sb.Append("#define BENCH_MASK 0xFFFFFFFFFFFFFFFFULL\n")
-	sb.Append("#define BENCH_VERSION_STRING \"1.5.6\"\n\n")
+	sb.Append(#"#define BENCH_VERSION_STRING "1.5.6"\#n\#n"#)
 	sb.Append("typedef enum BenchMode {\n")
 	sb.Append("\tBENCH_MODE_NONE = 0,\n")
 	sb.Append("\tBENCH_MODE_FAST = 1,\n")
@@ -26,7 +26,7 @@ fun BenchBindgenHeaderSource() -> String {
 	sb.Append("typedef void (*BenchCallback)(BenchOpaqueCtx *ctx, int code);\n\n")
 	var i: I64 = 0
 	for i < 12 {
-		let idx = I64ToString(i)
+		let idx = i.ToString()
 		sb.Append("typedef struct BenchItem")
 		sb.Append(idx)
 		sb.Append(" {\n")
@@ -42,7 +42,7 @@ fun BenchBindgenHeaderSource() -> String {
 	}
 	i = 0
 	for i < 24 {
-		let idx = I64ToString(i)
+		let idx = i.ToString()
 		sb.Append("BENCH_API BenchOpaqueCtx *bench_ctx_create")
 		sb.Append(idx)
 		sb.Append("(const char *name, int flags);\n")
@@ -77,16 +77,16 @@ fun BenchBuildDynamicConfig() -> BindgenConfig {
 
 fun BenchClangJsonSource() -> String {
 	let sb = StringBuilder.WithCapacity(8192)
-	sb.Append("{\"kind\":\"TranslationUnitDecl\",\"inner\":[")
+	sb.Append(#"{"kind":"TranslationUnitDecl","inner":["#)
 	var i: I64 = 0
 	for i < 16 {
 		if i > 0 {
 			sb.Append(",")
 		}
-		let idx = I64ToString(i)
-		sb.Append("{\"kind\":\"FunctionDecl\",\"name\":\"bench_json_fn")
+		let idx = i.ToString()
+		sb.Append(#"{"kind":"FunctionDecl","name":"bench_json_fn"#)
 		sb.Append(idx)
-		sb.Append("\",\"type\":{\"qualType\":\"int (const char *, unsigned long)\"},\"inner\":[{\"kind\":\"ParmVarDecl\",\"name\":\"name\",\"type\":{\"qualType\":\"const char *\"}},{\"kind\":\"ParmVarDecl\",\"name\":\"flags\",\"type\":{\"qualType\":\"unsigned long\"}}]}")
+		sb.Append(#"","type":{"qualType":"int (const char *, unsigned long)"},"inner":[{"kind":"ParmVarDecl","name":"name","type":{"qualType":"const char *"}},{"kind":"ParmVarDecl","name":"flags","type":{"qualType":"unsigned long"}}]}"#)
 		i += 1
 	}
 	sb.Append("]}")
@@ -97,12 +97,12 @@ fun BenchClangJsonSource() -> String {
 fun BenchParseCHeader(b: ^testing.Bench) {
 	let src = BenchBindgenHeaderSource()
 	b.SetBytes(src.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match ParseCHeader(src) {
 			.Ok(ir) => b.Keep(ir.funcs.Len() + ir.records.Len())
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
@@ -113,10 +113,10 @@ fun BenchGenerateStatic(b: ^testing.Bench) {
 		.Err(_) => HeaderIr.New()
 	}
 	let cfg = BenchBuildStaticConfig()
-	b.Iter(() => {
+	b.Iter { =>
 		let out = GenerateFromIr(ir, cfg)
 		b.Keep(out.Len())
-	})
+	}
 }
 
 @Bench
@@ -127,20 +127,20 @@ fun BenchGenerateDynamic(b: ^testing.Bench) {
 		.Err(_) => HeaderIr.New()
 	}
 	let cfg = BenchBuildDynamicConfig()
-	b.Iter(() => {
+	b.Iter { =>
 		let out = GenerateFromIr(ir, cfg)
 		b.Keep(out.Len())
-	})
+	}
 }
 
 @Bench
 fun BenchParseClangAstJson(b: ^testing.Bench) {
 	let src = BenchClangJsonSource()
 	b.SetBytes(src.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match ParseClangAstJson(src) {
 			.Ok(ir) => b.Keep(ir.funcs.Len())
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }

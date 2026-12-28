@@ -5,12 +5,16 @@ import std.strings
 
 @NoGC
 fun ParseJsonHex4(src: String, start: I64) -> ?I64 {
-	if start < 0 || start + 4 > src.Len() { return .None }
+	if start < 0 || start + 4 > src.Len() {
+		return .None
+	}
 	var v: I64 = 0
 	var i = start
 	for i < start + 4 {
 		let h = HexDigitVal(src.ByteAt(i))
-		if h < 0 { return .None }
+		if h < 0 {
+			return .None
+		}
 		v = v * 16 + h
 		i += 1
 	}
@@ -19,23 +23,23 @@ fun ParseJsonHex4(src: String, start: I64) -> ?I64 {
 
 fun AppendUtf8Codepoint(sb: StringBuilder, cpIn: I64) {
 	var cp = cpIn
-	if cp < 0 || cp > 0x10FFFF || cp >= 0xD800 && cp <= 0xDFFF {
+	if cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
 		cp = 0xFFFD
 	}
 	if cp < 0x80 {
 		sb.AppendByte(cp as U8)
 	} else if cp < 0x800 {
-		sb.AppendByte((0xC0 | cp >> 6) as U8)
-		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+		sb.AppendByte((0xC0 | (cp >> 6)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
 	} else if cp < 0x10000 {
-		sb.AppendByte((0xE0 | cp >> 12) as U8)
-		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
-		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+		sb.AppendByte((0xE0 | (cp >> 12)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
 	} else {
-		sb.AppendByte((0xF0 | cp >> 18) as U8)
-		sb.AppendByte((0x80 | cp >> 12 & 0x3F) as U8)
-		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
-		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+		sb.AppendByte((0xF0 | (cp >> 18)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 12) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
 	}
 }
 
@@ -88,12 +92,24 @@ def AstJsonParser {
 				box AstJsonVal.Null
 			}
 			.Some(b) => {
-				if b == b'n' { return self.ParseNull() }
-				if b == b't' || b == b'f' { return self.ParseBool() }
-				if b == b'"' { return box AstJsonVal.Str(self.ParseStr()) }
-				if b == b'[' { return self.ParseArr() }
-				if b == b'{' { return self.ParseObj() }
-				if b == b'-' || b >= b'0' && b <= b'9' { return self.ParseNum() }
+				if b == b'n' {
+					return self.ParseNull()
+				}
+				if b == b't' || b == b'f' {
+					return self.ParseBool()
+				}
+				if b == b'"' {
+					return box AstJsonVal.Str(self.ParseStr())
+				}
+				if b == b'[' {
+					return self.ParseArr()
+				}
+				if b == b'{' {
+					return self.ParseObj()
+				}
+				if b == b'-' || (b >= b'0' && b <= b'9') {
+					return self.ParseNum()
+				}
 				if self.err == "" {
 					self.err = "unexpected byte in JSON at offset " + self.pos.ToString()
 				}
@@ -145,7 +161,9 @@ def AstJsonParser {
 			}
 		}
 		let raw = self.src[start..self.pos]
-		if isFloat { return box AstJsonVal.Num(raw) }
+		if isFloat {
+			return box AstJsonVal.Num(raw)
+		}
 		match ParseSignedDecimal(raw) {
 			.Some(v) => box AstJsonVal.Int(v)
 			.None => box AstJsonVal.Num(raw)
@@ -191,11 +209,12 @@ def AstJsonParser {
 							self.pos += 5
 							var cp = cu
 							if cu >= 0xD800 && cu <= 0xDBFF {
-								if self.pos + 5 < n && self.src.ByteAt(self.pos) == b'\\' && self.src.ByteAt(self.pos + 1) == b'u' {
+								if self.pos + 5 < n && self.src.ByteAt(self.pos) == b'\\' &&
+										self.src.ByteAt(self.pos + 1) == b'u' {
 									match ParseJsonHex4(self.src, self.pos + 2) {
 										.Some(lo) => {
 											if lo >= 0xDC00 && lo <= 0xDFFF {
-												cp = 0x10000 + (cu - 0xD800 << 10) + (lo - 0xDC00)
+												cp = 0x10000 + ((cu - 0xD800) << 10) + (lo - 0xDC00)
 												self.pos += 6
 											} else {
 												cp = 0xFFFD
@@ -291,7 +310,9 @@ struct ParsedDecimal {
 
 fun ParseSignedDecimalEx(raw: String) -> ?ParsedDecimal {
 	let s = raw.Trim()
-	if s.Len() == 0 { return .None }
+	if s.Len() == 0 {
+		return .None
+	}
 	var neg = false
 	var start: I64 = 0
 	if s.ByteAt(0) == b'-' {
@@ -300,7 +321,9 @@ fun ParseSignedDecimalEx(raw: String) -> ?ParsedDecimal {
 	} else if s.ByteAt(0) == b'+' {
 		start = 1
 	}
-	if start >= s.Len() { return .None }
+	if start >= s.Len() {
+		return .None
+	}
 	let maxU64: U64 = 0xFFFFFFFFFFFFFFFF as U64
 	let i64MaxU: U64 = 0x7FFFFFFFFFFFFFFF as U64
 	let i64MinMag: U64 = 0x8000000000000000 as U64
@@ -308,15 +331,25 @@ fun ParseSignedDecimalEx(raw: String) -> ?ParsedDecimal {
 	var i = start
 	for i < s.Len() {
 		let b = s.ByteAt(i)
-		if b < b'0' || b > b'9' { return .None }
+		if b < b'0' || b > b'9' {
+			return .None
+		}
 		let d = (b - b'0') as U64
-		if acc > (maxU64 - d) / 10 as U64 { return .None }
+		if acc > (maxU64 - d) / 10 as U64 {
+			return .None
+		}
 		acc = acc * 10 + d
 		i += 1
 	}
 	if neg {
-		if acc > i64MinMag { return .None }
-		let value = if acc == i64MinMag { -9223372036854775807 - 1 } else { 0 - acc as I64 }
+		if acc > i64MinMag {
+			return .None
+		}
+		let value = if acc == i64MinMag {
+			-9223372036854775807 - 1
+		} else {
+			0 - acc as I64
+		}
 		return .Some(ParsedDecimal{ value: value; isUnsigned: false })
 	}
 	.Some(ParsedDecimal{ value: acc as I64; isUnsigned: acc > i64MaxU })
@@ -333,7 +366,9 @@ fun JsonGet(node: ^AstJsonVal, key: String) -> ?^AstJsonVal {
 	match *node {
 		.Obj(entries) => {
 			for e in entries {
-				if e.key == key { return .Some(e.val) }
+				if e.key == key {
+					return .Some(e.val)
+				}
 			}
 			.None
 		}
@@ -376,7 +411,9 @@ fun JsonGetArr(node: ^AstJsonVal, key: String) -> List[^AstJsonVal] {
 /// Parses a Clang `qualType` string (e.g. `"const char *"`, `"float[16]"`, `"void (*)(int, void *)"`) into a `CType`.
 pub fun ParseClangQualType(qualType: String) -> ^CType {
 	let trimmed = qualType.Trim()
-	if trimmed.Len() == 0 { return box CType.Void }
+	if trimmed.Len() == 0 {
+		return box CType.Void
+	}
 	let toks = LexC(trimmed)
 	var p = CParser{
 		toks: toks
@@ -409,7 +446,9 @@ pub fun ParseClangQualType(qualType: String) -> ^CType {
 		return box CType.FuncPtr(ptrTy, fnParamTypes)
 	}
 	// Array qualType: `char[64]` or `float[4][4]`
-	if p.IsSym("[") { return p.ParseArraySuffixes(ptrTy) }
+	if p.IsSym("[") {
+		return p.ParseArraySuffixes(ptrTy)
+	}
 	ptrTy
 }
 
@@ -419,7 +458,9 @@ fun ExtractClangReturnQualType(fnQualType: String) -> String {
 	// Note: for functions returning function pointers `void (*)(int) (double)`, fall back cleanly.
 	var i: I64 = 0
 	for i < fnQualType.Len() {
-		if fnQualType.ByteAt(i) == b'(' { return fnQualType[0..i].Trim() }
+		if fnQualType.ByteAt(i) == b'(' {
+			return fnQualType[0..i].Trim()
+		}
 		i += 1
 	}
 	fnQualType.Trim()
@@ -455,8 +496,10 @@ fun ExtractClangIntExpr(node: ^AstJsonVal) -> ClangIntExpr {
 		if valStr.Len() > 0 {
 			match ParseSignedDecimalEx(valStr) {
 				.Some(p) => {
-					let sigUnsigned = nodeType.Contains("unsigned") || nodeType.Contains("Uint") || nodeType.Contains("uint")
-					let sigU64 = nodeType.Contains("unsigned long long") || nodeType.Contains("uint64_t") || nodeType.Contains("Uint64")
+					let sigUnsigned = nodeType.Contains("unsigned") || nodeType.Contains("Uint") ||
+						nodeType.Contains("uint")
+					let sigU64 = nodeType.Contains("unsigned long long") || nodeType.Contains("uint64_t") ||
+						nodeType.Contains("Uint64")
 					let uns = p.isUnsigned || sigUnsigned
 					return ClangIntExpr{
 						found: true
@@ -493,7 +536,9 @@ fun ExtractClangIntExpr(node: ^AstJsonVal) -> ClangIntExpr {
 		let inner = JsonGetArr(node, "inner")
 		if inner.Len() > 0 {
 			let sub = ExtractClangIntExpr(inner[0])
-			if sub.overflow { return sub }
+			if sub.overflow {
+				return sub
+			}
 			if sub.found {
 				if op == "-" {
 					return ClangIntExpr{
@@ -528,7 +573,9 @@ fun ExtractClangIntExpr(node: ^AstJsonVal) -> ClangIntExpr {
 	let inner = JsonGetArr(node, "inner")
 	for child in inner {
 		let r = ExtractClangIntExpr(child)
-		if r.found || r.overflow { return r }
+		if r.found || r.overflow {
+			return r
+		}
 	}
 	MissingClangIntExpr()
 }
@@ -543,7 +590,9 @@ struct ClangAstWalker {
 
 def ClangAstWalker {
 	fun RegisterRecord(var self, rec: CRecord) {
-		if rec.name.Len() == 0 { return }
+		if rec.name.Len() == 0 {
+			return
+		}
 		if let .Some(idx) = self.recordIndex.Get(rec.name) {
 			if self.ir.records[idx].isOpaque && !rec.isOpaque {
 				self.ir.records[idx] = rec
@@ -600,7 +649,9 @@ def ClangAstWalker {
 			for lb >= 0 && body.ByteAt(lb) != b'[' {
 				lb -= 1
 			}
-			if lb < 0 { break }
+			if lb < 0 {
+				break
+			}
 			let dimStr = body[lb + 1..body.Len() - 1].Trim()
 			dims.Push(match ParseCIntLiteral(dimStr) {
 				.Some(v) => v
@@ -632,7 +683,11 @@ def ClangAstWalker {
 		let isUnion = tagUsed == "union"
 		let rawName = JsonGetStr(node, "name")
 		let isAnon = rawName.Len() == 0
-		let name = if isAnon { self.AllocAnonRecordName() } else { rawName }
+		let name = if isAnon {
+			self.AllocAnonRecordName()
+		} else {
+			rawName
+		}
 		let complete = JsonGetBool(node, "completeDefinition")
 		if !complete {
 			if !isAnon {
@@ -651,14 +706,18 @@ def ClangAstWalker {
 		for child in JsonGetArr(node, "inner") {
 			let childKind = JsonGetStr(child, "kind")
 			if childKind == "RecordDecl" {
-				if JsonGetBool(child, "isImplicit") { continue }
+				if JsonGetBool(child, "isImplicit") {
+					continue
+				}
 				let nestedName = self.ParseRecordNode(child)
 				if JsonGetStr(child, "name").Len() == 0 {
 					pendingAnon = nestedName
 				}
 				continue
 			}
-			if childKind != "FieldDecl" { continue }
+			if childKind != "FieldDecl" {
+				continue
+			}
 			if JsonGetBool(child, "isBitfield") || JsonGet(child, "bitWidth") != .None {
 				hasBitfields = true
 				pendingAnon = ""
@@ -698,7 +757,9 @@ def ClangAstWalker {
 	}
 
 	fun WalkNode(var self, node: ^AstJsonVal) {
-		if JsonGetBool(node, "isImplicit") { return }
+		if JsonGetBool(node, "isImplicit") {
+			return
+		}
 		let kind = JsonGetStr(node, "kind")
 
 		if kind == "TranslationUnitDecl" || kind == "LinkageSpecDecl" || kind == "ExternCContextDecl" {
@@ -737,10 +798,11 @@ def ClangAstWalker {
 						nextU64 = res.isU64
 						havePrev = false
 					} else if havePrev {
-						let alreadyMax = nextUnsigned && nextVal == -1 || nextVal == 9223372036854775807
+						let alreadyMax = (nextUnsigned && nextVal == -1) || nextVal == 9223372036854775807
 						if alreadyMax {
 							if self.err.Len() == 0 {
-								self.err = "enum constant `" + itemName + "` overflows 64-bit integer range after `" + prevName + "`"
+								self.err = "enum constant `" + itemName +
+									"` overflows 64-bit integer range after `" + prevName + "`"
 							}
 							nextVal = 0
 						} else {
@@ -767,12 +829,16 @@ def ClangAstWalker {
 
 		if kind == "TypedefDecl" {
 			let name = JsonGetStr(node, "name")
-			if name.Len() == 0 { return }
+			if name.Len() == 0 {
+				return
+			}
 			let qType = match JsonGet(node, "type") {
 				.Some(tObj) => JsonGetStr(tObj, "qualType")
 				.None => ""
 			}
-			if qType.Len() == 0 { return }
+			if qType.Len() == 0 {
+				return
+			}
 			let targetTy = ParseClangQualType(qType)
 			// Avoid redundant `typedef struct Foo Foo;` self-alias
 			let isSelfAlias = match *targetTy {
@@ -787,13 +853,19 @@ def ClangAstWalker {
 
 		if kind == "FunctionDecl" {
 			let name = JsonGetStr(node, "name")
-			if name.Len() == 0 { return }
+			if name.Len() == 0 {
+				return
+			}
 			let storage = JsonGetStr(node, "storageClass")
-			if storage == "static" { return }
+			if storage == "static" {
+				return
+			}
 			let inner = JsonGetArr(node, "inner")
 			// Skip inline function definitions that carry a CompoundStmt body.
 			for child in inner {
-				if JsonGetStr(child, "kind") == "CompoundStmt" { return }
+				if JsonGetStr(child, "kind") == "CompoundStmt" {
+					return
+				}
 			}
 			let qType = match JsonGet(node, "type") {
 				.Some(tObj) => JsonGetStr(tObj, "qualType")
@@ -828,7 +900,9 @@ def ClangAstWalker {
 pub fun ParseClangAstJson(jsonText: String) -> HeaderIr ! BindgenError {
 	var p = AstJsonParser{ src: jsonText; pos: 0; err: "" }
 	let root = p.ParseVal()
-	if p.err.Len() > 0 { return .Err(BindgenError.New("clang-json", p.err)) }
+	if p.err.Len() > 0 {
+		return .Err(BindgenError.New("clang-json", p.err))
+	}
 	var walker = ClangAstWalker{ ir: HeaderIr.New(); recordIndex: [:]; err: "" }
 	walker.WalkNode(root)
 	if walker.err.Len() > 0 {

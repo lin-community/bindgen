@@ -243,7 +243,7 @@ fun TestClangAstJsonCodegenBothModes(t: ^testing.Test) {
 	t.Assert(staticCode.Contains("@ReprC\n@Union\npub struct DemoData"))
 	t.Assert(staticCode.Contains("pub type DemoCtx = ffi.CVoid"))
 	t.Assert(staticCode.Contains("pub type DemoCallback = ?ffi.CFunc[(I32, ?*U8) -> Unit]"))
-	t.Assert(staticCode.Contains("@Extern(\"demo_create\", lib: \"demo\")"))
+	t.Assert(staticCode.Contains(#"@Extern("demo_create", lib: "demo")"#))
 	t.Assert(staticCode.Contains("pub fun DemoCreate(name: ?*U8, cb: DemoCallback) -> ?*DemoCtx"))
 
 	var dynCfg = BindgenConfig.Default()
@@ -264,7 +264,7 @@ fun TestClangAstJsonCodegenBothModes(t: ^testing.Test) {
 
 @Test
 fun TestClangJsonUnicodeEscapesAndBitfields(t: ^testing.Test) {
-	let json = "{\"kind\":\"TranslationUnitDecl\",\"inner\":[{\"kind\":\"FunctionDecl\",\"name\":\"fn_\\u4E2D\\u6587\\uD83D\\uDE00\",\"type\":{\"qualType\":\"void (void)\"}},{\"kind\":\"RecordDecl\",\"tagUsed\":\"struct\",\"name\":\"BitRec\",\"completeDefinition\":true,\"inner\":[{\"kind\":\"FieldDecl\",\"name\":\"a\",\"isBitfield\":true,\"type\":{\"qualType\":\"unsigned int\"}},{\"kind\":\"FieldDecl\",\"name\":\"b\",\"type\":{\"qualType\":\"int\"}}]}]}"
+	let json = #"{"kind":"TranslationUnitDecl","inner":[{"kind":"FunctionDecl","name":"fn_\u4E2D\u6587\uD83D\uDE00","type":{"qualType":"void (void)"}},{"kind":"RecordDecl","tagUsed":"struct","name":"BitRec","completeDefinition":true,"inner":[{"kind":"FieldDecl","name":"a","isBitfield":true,"type":{"qualType":"unsigned int"}},{"kind":"FieldDecl","name":"b","type":{"qualType":"int"}}]}]}"#
 	let ir = match ParseClangAstJson(json) {
 		.Ok(v) => v
 		.Err(e) => {
@@ -277,7 +277,7 @@ fun TestClangJsonUnicodeEscapesAndBitfields(t: ^testing.Test) {
 	t.Equal(ir.records.Len(), 1)
 	t.Assert(ir.records[0].isOpaque, "bitfield record from Clang JSON must be opaque")
 
-	let ldJson = "{\"kind\":\"TranslationUnitDecl\",\"inner\":[{\"kind\":\"RecordDecl\",\"tagUsed\":\"struct\",\"name\":\"LdRec\",\"completeDefinition\":true,\"inner\":[{\"kind\":\"FieldDecl\",\"name\":\"v\",\"type\":{\"qualType\":\"long double\"}}]}]}"
+	let ldJson = #"{"kind":"TranslationUnitDecl","inner":[{"kind":"RecordDecl","tagUsed":"struct","name":"LdRec","completeDefinition":true,"inner":[{"kind":"FieldDecl","name":"v","type":{"qualType":"long double"}}]}]}"#
 	match GenerateFromClangJson(ldJson, BindgenConfig.Default()) {
 		.Ok(_) => t.Error("expected unsupported long double error from Clang JSON")
 		.Err(e) => t.Assert(e.message.Contains("long double"))
@@ -352,12 +352,12 @@ fun TestClangJsonAnonymousNestedRecordsAndHugeEnums(t: ^testing.Test) {
 	t.Assert(out.Contains("pub type E = U64"))
 	t.Assert(out.Contains("pub const BIG: U64 = 0xFFFFFFFFFFFFFFFF"))
 
-	let overflowJson = "{\"kind\":\"TranslationUnitDecl\",\"inner\":[{\"kind\":\"EnumDecl\",\"name\":\"O\",\"inner\":[{\"kind\":\"EnumConstantDecl\",\"name\":\"OVER\",\"inner\":[{\"kind\":\"ConstantExpr\",\"value\":\"18446744073709551616\"}]}]}]}"
+	let overflowJson = #"{"kind":"TranslationUnitDecl","inner":[{"kind":"EnumDecl","name":"O","inner":[{"kind":"EnumConstantDecl","name":"OVER","inner":[{"kind":"ConstantExpr","value":"18446744073709551616"}]}]}]}"#
 	match ParseClangAstJson(overflowJson) {
 		.Ok(_) => t.Error("expected Clang JSON enum overflow error")
 		.Err(e) => t.Assert(e.message.Contains("overflow"))
 	}
-	let implicitOverflowJson = "{\"kind\":\"TranslationUnitDecl\",\"inner\":[{\"kind\":\"EnumDecl\",\"name\":\"O\",\"inner\":[{\"kind\":\"EnumConstantDecl\",\"name\":\"BIG\",\"inner\":[{\"kind\":\"ConstantExpr\",\"value\":\"18446744073709551615\"}]},{\"kind\":\"EnumConstantDecl\",\"name\":\"NEXT\"}]}]}"
+	let implicitOverflowJson = #"{"kind":"TranslationUnitDecl","inner":[{"kind":"EnumDecl","name":"O","inner":[{"kind":"EnumConstantDecl","name":"BIG","inner":[{"kind":"ConstantExpr","value":"18446744073709551615"}]},{"kind":"EnumConstantDecl","name":"NEXT"}]}]}"#
 	match ParseClangAstJson(implicitOverflowJson) {
 		.Ok(_) => t.Error("expected Clang JSON implicit enum increment overflow error")
 		.Err(e) => t.Assert(e.message.Contains("overflow"))
@@ -366,7 +366,7 @@ fun TestClangJsonAnonymousNestedRecordsAndHugeEnums(t: ^testing.Test) {
 
 @Test
 fun TestInvalidAnonRecordArrayDimensionRejected(t: ^testing.Test) {
-	let badAnonArray = "{\"kind\":\"TranslationUnitDecl\",\"inner\":[{\"kind\":\"RecordDecl\",\"tagUsed\":\"struct\",\"name\":\"Outer\",\"completeDefinition\":true,\"inner\":[{\"kind\":\"RecordDecl\",\"tagUsed\":\"union\",\"inner\":[{\"kind\":\"FieldDecl\",\"name\":\"i\",\"type\":{\"qualType\":\"int\"}}]},{\"kind\":\"FieldDecl\",\"name\":\"anon\",\"type\":{\"qualType\":\"int[bad_dim]\"}}]}]}"
+	let badAnonArray = #"{"kind":"TranslationUnitDecl","inner":[{"kind":"RecordDecl","tagUsed":"struct","name":"Outer","completeDefinition":true,"inner":[{"kind":"RecordDecl","tagUsed":"union","inner":[{"kind":"FieldDecl","name":"i","type":{"qualType":"int"}}]},{"kind":"FieldDecl","name":"anon","type":{"qualType":"int[bad_dim]"}}]}]}"#
 	match ParseClangAstJson(badAnonArray) {
 		.Ok(_) => t.Error("expected invalid clang anonymous record array dimension error")
 		.Err(e) => t.Assert(e.message.Contains("array dimension"))

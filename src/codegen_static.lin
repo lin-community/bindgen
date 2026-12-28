@@ -11,9 +11,9 @@ pub fun EscapeLinString(s: String) -> String {
 	for i < s.Len() {
 		let b = s.ByteAt(i)
 		if b == b'"' {
-			sb.Append("\\\"")
+			sb.Append(#"\""#)
 		} else if b == b'\\' {
-			sb.Append("\\\\")
+			sb.Append(#"\\"#)
 		} else if b == b'\n' {
 			sb.Append("\\n")
 		} else if b == b'\r' {
@@ -32,9 +32,15 @@ pub fun EscapeLinString(s: String) -> String {
 
 /// Chooses an appropriate Lin integer type (`I32`, `I64`, or `U64`) for a C constant value.
 fun ConstIntType(v: I64, isUnsigned: Bool, isU64: Bool) -> String {
-	if isU64 { return "U64" }
-	if isUnsigned && v < 0 { return "U64" }
-	if v >= -2147483648 && v <= 2147483647 { return "I32" }
+	if isU64 {
+		return "U64"
+	}
+	if isUnsigned && v < 0 {
+		return "U64"
+	}
+	if v >= -2147483648 && v <= 2147483647 {
+		return "I32"
+	}
 	"I64"
 }
 
@@ -54,7 +60,7 @@ fun FormatU64Hex(u: U64) -> String {
 	var shift: I64 = 60
 	var started = false
 	for shift >= 0 {
-		let nibble = (u >> shift as U64 & 0xF) as I64
+		let nibble = ((u >> (shift as U64)) & 0xF) as I64
 		if nibble != 0 || started || shift == 0 {
 			started = true
 			sb.AppendByte(HEX_DIGITS[nibble])
@@ -103,7 +109,9 @@ fun AllocUniqueNameAvoiding(emitted: Map[String, Bool], reserved: Map[String, Bo
 /// Returns true when a record should be emitted: user-visible records honor prefix filters,
 /// while synthetic anonymous nested records are always kept so enclosing layouts stay intact.
 fun ShouldIncludeRecordName(name: String, cfg: BindgenConfig) -> Bool {
-	if name.StartsWith("__anon_") { return true }
+	if name.StartsWith("__anon_") {
+		return true
+	}
 	ShouldInclude(name, cfg)
 }
 
@@ -119,23 +127,41 @@ pub fun BuildKnownTypeMap(ir: HeaderIr, cfg: BindgenConfig) -> Map[String, Strin
 		used.Set("ERR_SYMBOL_NOT_FOUND", true)
 	}
 	for rec in ir.records {
-		if rec.name.Len() == 0 { continue }
-		if !ShouldIncludeRecordName(rec.name, cfg) { continue }
-		if known.Has(rec.name) { continue }
+		if rec.name.Len() == 0 {
+			continue
+		}
+		if !ShouldIncludeRecordName(rec.name, cfg) {
+			continue
+		}
+		if known.Has(rec.name) {
+			continue
+		}
 		let linName = AllocUniqueName(used, RenameType(rec.name, cfg))
 		known.Set(rec.name, linName)
 	}
 	for en in ir.enums {
-		if en.name.Len() == 0 { continue }
-		if !ShouldInclude(en.name, cfg) { continue }
-		if known.Has(en.name) { continue }
+		if en.name.Len() == 0 {
+			continue
+		}
+		if !ShouldInclude(en.name, cfg) {
+			continue
+		}
+		if known.Has(en.name) {
+			continue
+		}
 		let linName = AllocUniqueName(used, RenameType(en.name, cfg))
 		known.Set(en.name, linName)
 	}
 	for td in ir.typedefs {
-		if td.name.Len() == 0 { continue }
-		if !ShouldInclude(td.name, cfg) { continue }
-		if known.Has(td.name) { continue }
+		if td.name.Len() == 0 {
+			continue
+		}
+		if !ShouldInclude(td.name, cfg) {
+			continue
+		}
+		if known.Has(td.name) {
+			continue
+		}
 		let linName = AllocUniqueName(used, RenameType(td.name, cfg))
 		known.Set(td.name, linName)
 	}
@@ -144,7 +170,13 @@ pub fun BuildKnownTypeMap(ir: HeaderIr, cfg: BindgenConfig) -> Map[String, Strin
 
 /// Emits constants, enum constants, type aliases, opaque handles, structs, and unions into `sb`.
 /// Colliding renamed identifiers are deterministically disambiguated instead of silently dropped.
-pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, knownTypes: Map[String, String], emittedNames: Map[String, Bool]) {
+pub fun EmitSharedDecls(
+	sb: StringBuilder,
+	ir: HeaderIr,
+	cfg: BindgenConfig,
+	knownTypes: Map[String, String],
+	emittedNames: Map[String, Bool],
+) {
 	let typeCount = ir.records.Len() + ir.enums.Len() + ir.typedefs.Len()
 	let reservedTypes: Map[String, Bool] = Map[String, Bool].WithCapacity(typeCount)
 	for rec in ir.records {
@@ -168,8 +200,12 @@ pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, kno
 	// 1. #define constants
 	var wroteConsts = false
 	for c in ir.consts {
-		if c.name.Len() == 0 || !ShouldInclude(c.name, cfg) { continue }
-		if seenConstRaw.Has(c.name) { continue }
+		if c.name.Len() == 0 || !ShouldInclude(c.name, cfg) {
+			continue
+		}
+		if seenConstRaw.Has(c.name) {
+			continue
+		}
 		seenConstRaw.Set(c.name, true)
 		let linName = AllocUniqueNameAvoiding(emittedNames, reservedTypes, RenameConst(c.name, cfg))
 		match c.value {
@@ -207,7 +243,7 @@ pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, kno
 				emittedNames.Set(linName, true)
 				var enumTy = "I32"
 				for item in en.items {
-					if item.isU64 || item.isUnsigned && item.value < 0 {
+					if item.isU64 || (item.isUnsigned && item.value < 0) {
 						enumTy = "U64"
 						break
 					}
@@ -224,9 +260,13 @@ pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, kno
 			}
 		}
 		for item in en.items {
-			if item.name.Len() == 0 || !ShouldInclude(item.name, cfg) { continue }
+			if item.name.Len() == 0 || !ShouldInclude(item.name, cfg) {
+				continue
+			}
 			let rawKey = en.name + "::" + item.name
-			if seenEnumRaw.Has(rawKey) { continue }
+			if seenEnumRaw.Has(rawKey) {
+				continue
+			}
 			seenEnumRaw.Set(rawKey, true)
 			let itemName = AllocUniqueNameAvoiding(emittedNames, reservedTypes, RenameConst(item.name, cfg))
 			let ty = ConstIntType(item.value, item.isUnsigned, item.isU64)
@@ -246,9 +286,13 @@ pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, kno
 
 	// 3. Structs, Unions, and Opaque handles
 	for rec in ir.records {
-		if rec.name.Len() == 0 || !ShouldIncludeRecordName(rec.name, cfg) { continue }
+		if rec.name.Len() == 0 || !ShouldIncludeRecordName(rec.name, cfg) {
+			continue
+		}
 		let linName = knownTypes.GetOr(rec.name, RenameType(rec.name, cfg))
-		if emittedNames.Has(linName) { continue }
+		if emittedNames.Has(linName) {
+			continue
+		}
 		emittedNames.Set(linName, true)
 
 		if rec.isOpaque || rec.fields.Len() == 0 {
@@ -288,12 +332,18 @@ pub fun EmitSharedDecls(sb: StringBuilder, ir: HeaderIr, cfg: BindgenConfig, kno
 	// 4. Typedefs
 	var wroteTypedefs = false
 	for td in ir.typedefs {
-		if td.name.Len() == 0 || !ShouldInclude(td.name, cfg) { continue }
+		if td.name.Len() == 0 || !ShouldInclude(td.name, cfg) {
+			continue
+		}
 		let linName = knownTypes.GetOr(td.name, RenameType(td.name, cfg))
-		if emittedNames.Has(linName) { continue }
+		if emittedNames.Has(linName) {
+			continue
+		}
 		let targetStr = MapCType(*td.target, false, knownTypes)
 		// Avoid self-alias cycle (`pub type Foo = Foo`)
-		if targetStr == linName { continue }
+		if targetStr == linName {
+			continue
+		}
 		emittedNames.Set(linName, true)
 		sb.Append("pub type ")
 		sb.Append(linName)
@@ -341,8 +391,12 @@ pub fun GenerateStatic(ir: HeaderIr, cfg: BindgenConfig) -> String {
 
 	let emittedCFuncs: Map[String, Bool] = [:]
 	for fn in ir.funcs {
-		if fn.name.Len() == 0 || !ShouldInclude(fn.name, cfg) { continue }
-		if emittedCFuncs.Has(fn.name) { continue }
+		if fn.name.Len() == 0 || !ShouldInclude(fn.name, cfg) {
+			continue
+		}
+		if emittedCFuncs.Has(fn.name) {
+			continue
+		}
 		emittedCFuncs.Set(fn.name, true)
 		let linName = AllocUniqueName(emittedNames, RenameFunc(fn.name, cfg))
 
@@ -356,25 +410,50 @@ pub fun GenerateStatic(ir: HeaderIr, cfg: BindgenConfig) -> String {
 		}
 		body.Append(")\n")
 
-		body.Append("pub fun ")
-		body.Append(linName)
-		body.Append("(")
 		let params = BuildFuncParams(fn, knownTypes, cfg)
+		let retStr = MapCType(*fn.ret, true, knownTypes)
+		let sigSb = StringBuilder.New()
+		sigSb.Append("pub fun ")
+		sigSb.Append(linName)
+		sigSb.Append("(")
 		var i: I64 = 0
 		for pair in params {
 			if i > 0 {
-				body.Append(", ")
+				sigSb.Append(", ")
 			}
-			body.Append(pair.name)
-			body.Append(": ")
-			body.Append(pair.ty)
+			sigSb.Append(pair.name)
+			sigSb.Append(": ")
+			sigSb.Append(pair.ty)
 			i += 1
 		}
 		if fn.isVariadic && params.Len() > 0 {
-			body.Append(", ...")
+			sigSb.Append(", ...")
 		}
-		body.Append(")")
-		let retStr = MapCType(*fn.ret, true, knownTypes)
+		sigSb.Append(")")
+		let singleLine = sigSb.Build()
+		let retLen = if retStr != "Unit" {
+			4 + retStr.Len()
+		} else {
+			0
+		}
+		if params.Len() > 0 && singleLine.Len() + retLen >= 120 {
+			body.Append("pub fun ")
+			body.Append(linName)
+			body.Append("(\n")
+			for pair in params {
+				body.Append("\t")
+				body.Append(pair.name)
+				body.Append(": ")
+				body.Append(pair.ty)
+				body.Append(",\n")
+			}
+			if fn.isVariadic {
+				body.Append("\t...,\n")
+			}
+			body.Append(")")
+		} else {
+			body.Append(singleLine)
+		}
 		if retStr != "Unit" {
 			body.Append(" -> ")
 			body.Append(retStr)

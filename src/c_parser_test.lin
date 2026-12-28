@@ -410,12 +410,12 @@ fun TestCIntLiteralOverflowAndCEscapes(t: ^testing.Test) {
 	t.Assert(ParseCIntLiteral("42UL") == .Some(42))
 	t.Assert(ParseCIntLiteral("notanumber") == .None)
 
-	let hdr = """
-		#define CH_FF '\\xFF'
-		#define CH_A '\\a'
-		#define CH_OCT '\\101'
-		#define STR_FF "\\xFF\\x41\\n"
-		"""
+	let hdr = #"""
+		#define CH_FF '\xFF'
+		#define CH_A '\a'
+		#define CH_OCT '\101'
+		#define STR_FF "\xFF\x41\n"
+		"""#
 	let ir = match ParseCHeader(hdr) {
 		.Ok(v) => v
 		.Err(e) => {
@@ -528,10 +528,11 @@ fun TestLongDoubleBitfieldsAndAnonymousUnionLayout(t: ^testing.Test) {
 			t.Equal(rec.fields[1].name, "f")
 		}
 	}
-	t.Assert(foundLD && foundBits && foundAnon && foundAnonUnion && foundOuterInlineBits && foundOuterAnonBitUnion && foundContainsBits)
+	t.Assert(foundLD && foundBits && foundAnon && foundAnonUnion && foundOuterInlineBits &&
+		foundOuterAnonBitUnion && foundContainsBits)
 
 	// long double must be rejected by the high-level API instead of silently becoming F64.
-	var cfg = BindgenConfig.Default()
+	let cfg = BindgenConfig.Default()
 	let res = GenerateFromHeader(hdr, cfg)
 	match res {
 		.Ok(_) => t.Error("expected unsupported long double error")

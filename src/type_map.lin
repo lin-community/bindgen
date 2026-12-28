@@ -5,19 +5,24 @@ import std.strings
 /// Returns `true` if `s` is a Lin reserved keyword that cannot be used directly as an identifier.
 pub fun IsLinKeyword(s: String) -> Bool {
 	match s {
-		"as" | "asm" | "box" | "break" | "const" | "continue" | "def" | "defer" | "dyn" | "else" | "enum" | "false" | "fixed" | "for" | "fun" | "if" | "import" | "in" | "is" | "let" | "match" | "pub" | "recover" | "return" | "select" | "self" | "Self" | "spawn" | "struct" | "trait" | "true" | "try" | "type" | "unsafe" | "var" | "while" => true
+		"as" | "asm" | "box" | "break" | "const" | "continue" | "def" | "defer" | "dyn" |
+			"else" | "enum" | "false" | "fixed" | "for" | "fun" | "if" | "import" | "in" | "is" |
+			"let" | "match" | "pub" | "recover" | "return" | "select" | "self" | "Self" | "spawn" |
+			"struct" | "trait" | "true" | "try" | "type" | "unsafe" | "var" | "while" => true
 		_ => false
 	}
 }
 
 /// Sanitizes an identifier so it is a valid Lin identifier (never empty, never starts with a digit, never a keyword).
 pub fun SanitizeIdent(name: String, fallback: String) -> String {
-	if name.Len() == 0 { return fallback }
+	if name.Len() == 0 {
+		return fallback
+	}
 	let sb = StringBuilder.New()
 	var i: I64 = 0
 	for i < name.Len() {
 		let b = name.ByteAt(i)
-		let ok = b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' || b == b'_'
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_'
 		if ok {
 			sb.AppendByte(b)
 		} else {
@@ -26,7 +31,9 @@ pub fun SanitizeIdent(name: String, fallback: String) -> String {
 		i += 1
 	}
 	var out = sb.Build()
-	if out.Len() == 0 { return fallback }
+	if out.Len() == 0 {
+		return fallback
+	}
 	let first = out.ByteAt(0)
 	if first >= b'0' && first <= b'9' {
 		out = "n_" + out
@@ -47,10 +54,14 @@ pub fun ShouldInclude(name: String, cfg: BindgenConfig) -> Bool {
 				break
 			}
 		}
-		if !matched { return false }
+		if !matched {
+			return false
+		}
 	}
 	for p in cfg.blockPrefixes {
-		if p.Len() > 0 && name.StartsWith(p) { return false }
+		if p.Len() > 0 && name.StartsWith(p) {
+			return false
+		}
 	}
 	true
 }
@@ -71,7 +82,9 @@ fun IsAllUpperAscii(s: String) -> Bool {
 	var i: I64 = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
-		if b >= b'a' && b <= b'z' { return false }
+		if b >= b'a' && b <= b'z' {
+			return false
+		}
 		if b >= b'A' && b <= b'Z' {
 			hasAlpha = true
 		}
@@ -82,13 +95,17 @@ fun IsAllUpperAscii(s: String) -> Bool {
 
 @NoGC
 fun ToUpperAsciiByte(b: U8) -> U8 {
-	if b >= b'a' && b <= b'z' { return b - 32 }
+	if b >= b'a' && b <= b'z' {
+		return b - 32
+	}
 	b
 }
 
 @NoGC
 fun ToLowerAsciiByte(b: U8) -> U8 {
-	if b >= b'A' && b <= b'Z' { return b + 32 }
+	if b >= b'A' && b <= b'Z' {
+		return b + 32
+	}
 	b
 }
 
@@ -101,7 +118,9 @@ pub fun ToPascalCase(raw: String) -> String {
 		for i < n && raw.ByteAt(i) == b'_' {
 			i += 1
 		}
-		if i >= n { break }
+		if i >= n {
+			break
+		}
 		let start = i
 		for i < n && raw.ByteAt(i) != b'_' {
 			i += 1
@@ -122,14 +141,18 @@ pub fun ToPascalCase(raw: String) -> String {
 		}
 	}
 	let res = sb.Build()
-	if res.Len() == 0 { return SanitizeIdent(raw, "Item") }
+	if res.Len() == 0 {
+		return SanitizeIdent(raw, "Item")
+	}
 	SanitizeIdent(res, "Item")
 }
 
 /// Converts a C identifier to `camelCase`.
 pub fun ToCamelCase(raw: String) -> String {
 	let pascal = ToPascalCase(raw)
-	if pascal.Len() == 0 { return "item" }
+	if pascal.Len() == 0 {
+		return "item"
+	}
 	let sb = StringBuilder.WithCapacity(pascal.Len())
 	sb.AppendByte(ToLowerAsciiByte(pascal.ByteAt(0)))
 	if pascal.Len() > 1 {
@@ -144,7 +167,7 @@ pub fun ToUpperSnake(raw: String) -> String {
 	var i: I64 = 0
 	for i < raw.Len() {
 		let b = raw.ByteAt(i)
-		if b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' {
+		if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') {
 			sb.AppendByte(ToUpperAsciiByte(b))
 		} else {
 			sb.AppendByte(b'_')
@@ -152,7 +175,9 @@ pub fun ToUpperSnake(raw: String) -> String {
 		i += 1
 	}
 	let out = sb.Build()
-	if out.Len() == 0 { return "LIB" }
+	if out.Len() == 0 {
+		return "LIB"
+	}
 	out
 }
 
@@ -191,7 +216,9 @@ pub fun RenameField(cName: String, cfg: BindgenConfig) -> String {
 /// Renames a C function parameter name to a valid Lin parameter identifier.
 pub fun RenameParam(cName: String, index: I64, cfg: BindgenConfig) -> String {
 	let fallback = "arg" + index.ToString()
-	if cName.Len() == 0 { return fallback }
+	if cName.Len() == 0 {
+		return fallback
+	}
 	match cfg.rename {
 		.Pascal => ToCamelCase(cName)
 		.Keep => SanitizeIdent(cName, fallback)
@@ -308,7 +335,9 @@ pub fun IsBareVoid(ty: CType, knownTypes: Map[String, String]) -> Bool {
 	match ty {
 		.Void => true
 		.Named(rawName) => {
-			if knownTypes.Has(rawName) { return false }
+			if knownTypes.Has(rawName) {
+				return false
+			}
 			if let .Some(b) = MapBuiltinCTypeName(rawName) {
 				return b == "ffi.CVoid"
 			}
@@ -321,7 +350,9 @@ pub fun IsBareVoid(ty: CType, knownTypes: Map[String, String]) -> Bool {
 /// Ensures a type used in a struct field or function parameter is not bare `ffi.CVoid` (falls back to `?*ffi.CVoid` if unknown by-value).
 pub fun MapValueCType(ty: CType, knownTypes: Map[String, String]) -> String {
 	let mapped = MapCType(ty, false, knownTypes)
-	if mapped == "ffi.CVoid" { return "?*ffi.CVoid" }
+	if mapped == "ffi.CVoid" {
+		return "?*ffi.CVoid"
+	}
 	mapped
 }
 
@@ -333,11 +364,15 @@ pub fun UnsupportedTypeReason(ty: CType) -> String {
 		.Array(elem, _) => UnsupportedTypeReason(*elem)
 		.FuncPtr(ret, params) => {
 			let r = UnsupportedTypeReason(*ret)
-			if r != "" { return r }
+			if r != "" {
+				return r
+			}
 			var i: I64 = 0
 			for i < params.Len() {
 				let pr = UnsupportedTypeReason(*params[i])
-				if pr != "" { return pr }
+				if pr != "" {
+					return pr
+				}
 				i += 1
 			}
 			""

@@ -18,12 +18,12 @@ struct CTok {
 
 @NoGC
 fun IsIdentStart(b: U8) -> Bool {
-	b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b == b'_'
+	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
 }
 
 @NoGC
 fun IsIdentCont(b: U8) -> Bool {
-	IsIdentStart(b) || b >= b'0' && b <= b'9'
+	IsIdentStart(b) || (b >= b'0' && b <= b'9')
 }
 
 @NoGC
@@ -33,9 +33,15 @@ fun IsDigit(b: U8) -> Bool {
 
 @NoGC
 fun HexDigitVal(b: U8) -> I64 {
-	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
-	if b >= b'a' && b <= b'f' { return 10 + (b - b'a') as I64 }
-	if b >= b'A' && b <= b'F' { return 10 + (b - b'A') as I64 }
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0') as I64
+	}
+	if b >= b'a' && b <= b'f' {
+		return 10 + (b - b'a') as I64
+	}
+	if b >= b'A' && b <= b'F' {
+		return 10 + (b - b'A') as I64
+	}
 	-1
 }
 
@@ -43,7 +49,9 @@ fun HexDigitVal(b: U8) -> I64 {
 /// Returns `.None` when the literal's magnitude exceeds `U64` max or the syntax is invalid.
 pub fun ParseCIntLiteral(raw: String) -> ?I64 {
 	let s = raw.Trim()
-	if s.Len() == 0 { return .None }
+	if s.Len() == 0 {
+		return .None
+	}
 	var end = s.Len()
 	for end > 0 {
 		let c = s.ByteAt(end - 1)
@@ -53,7 +61,9 @@ pub fun ParseCIntLiteral(raw: String) -> ?I64 {
 			break
 		}
 	}
-	if end == 0 { return .None }
+	if end == 0 {
+		return .None
+	}
 	let core = s[0..end]
 	let maxU64: U64 = 0xFFFFFFFFFFFFFFFF as U64
 	var base: U64 = 10 as U64
@@ -90,18 +100,28 @@ pub fun ParseCIntLiteral(raw: String) -> ?I64 {
 				-1
 			}
 		} else if base == 8 as U64 {
-			d = if b >= b'0' && b <= b'7' { (b - b'0') as I64 } else { -1 }
+			d = if b >= b'0' && b <= b'7' {
+				(b - b'0') as I64
+			} else {
+				-1
+			}
 		} else {
 			d = if IsDigit(b) { (b - b'0') as I64 } else { -1 }
 		}
-		if d < 0 { return .None }
+		if d < 0 {
+			return .None
+		}
 		anyDigit = true
 		let du = d as U64
-		if acc > (maxU64 - du) / base { return .None }
+		if acc > (maxU64 - du) / base {
+			return .None
+		}
 		acc = acc * base + du
 		i += 1
 	}
-	if !anyDigit { return .None }
+	if !anyDigit {
+		return .None
+	}
 	.Some(acc as I64)
 }
 
@@ -133,7 +153,9 @@ fun HasUnsigned64Marker(expr: String) -> Bool {
 					break
 				}
 			}
-			if uCount > 0 && lCount >= 2 { return true }
+			if uCount > 0 && lCount >= 2 {
+				return true
+			}
 		} else {
 			i += 1
 		}
@@ -142,7 +164,9 @@ fun HasUnsigned64Marker(expr: String) -> Bool {
 }
 
 fun HasUnsignedMarker(expr: String) -> Bool {
-	if HasUnsigned64Marker(expr) { return true }
+	if HasUnsigned64Marker(expr) {
+		return true
+	}
 	if expr.Contains("Uint32") || expr.Contains("uint32_t") || expr.Contains("unsigned") {
 		return true
 	}
@@ -155,7 +179,9 @@ fun HasUnsignedMarker(expr: String) -> Bool {
 				i += 1
 			}
 			let lit = expr[start..i]
-			if HasUnsignedSuffix(lit) { return true }
+			if HasUnsignedSuffix(lit) {
+				return true
+			}
 		} else {
 			i += 1
 		}
@@ -167,7 +193,9 @@ fun HasUnsignedSuffix(raw: String) -> Bool {
 	var i = raw.Len() - 1
 	for i >= 0 {
 		let c = raw.ByteAt(i)
-		if c == b'u' || c == b'U' { return true }
+		if c == b'u' || c == b'U' {
+			return true
+		}
 		if c == b'l' || c == b'L' {
 			i -= 1
 		} else {
@@ -190,7 +218,9 @@ fun HasHugeUnsignedLiteral(expr: String) -> Bool {
 			}
 			let lit = expr[start..i]
 			if let .Some(v) = ParseCIntLiteral(lit) {
-				if v < 0 { return true }
+				if v < 0 {
+					return true
+				}
 			}
 		} else {
 			i += 1
@@ -202,7 +232,9 @@ fun HasHugeUnsignedLiteral(expr: String) -> Bool {
 /// Returns true when `raw` is a syntactically valid C integer literal whose value exceeds `U64` max.
 fun IsOverflowingIntLiteral(raw: String) -> Bool {
 	let s = raw.Trim()
-	if s.Len() == 0 { return false }
+	if s.Len() == 0 {
+		return false
+	}
 	var end = s.Len()
 	for end > 0 {
 		let c = s.ByteAt(end - 1)
@@ -212,7 +244,9 @@ fun IsOverflowingIntLiteral(raw: String) -> Bool {
 			break
 		}
 	}
-	if end == 0 { return false }
+	if end == 0 {
+		return false
+	}
 	let core = s[0..end]
 	var base: I64 = 10
 	var start: I64 = 0
@@ -226,7 +260,9 @@ fun IsOverflowingIntLiteral(raw: String) -> Bool {
 		base = 8
 		start = 1
 	}
-	if start >= core.Len() { return false }
+	if start >= core.Len() {
+		return false
+	}
 	var anyDigit = false
 	var i = start
 	for i < core.Len() {
@@ -245,11 +281,15 @@ fun IsOverflowingIntLiteral(raw: String) -> Bool {
 		} else {
 			valid = IsDigit(b)
 		}
-		if !valid { return false }
+		if !valid {
+			return false
+		}
 		anyDigit = true
 		i += 1
 	}
-	if !anyDigit { return false }
+	if !anyDigit {
+		return false
+	}
 	ParseCIntLiteral(raw) == .None
 }
 
@@ -263,7 +303,9 @@ fun HasOverflowingIntLiteral(expr: String) -> Bool {
 			for i < n && (IsIdentCont(expr.ByteAt(i)) || expr.ByteAt(i) == b'\'') {
 				i += 1
 			}
-			if IsOverflowingIntLiteral(expr[start..i]) { return true }
+			if IsOverflowingIntLiteral(expr[start..i]) {
+				return true
+			}
 		} else {
 			i += 1
 		}
@@ -356,33 +398,61 @@ fun JoinLineContinuations(src: String) -> String {
 /// Decodes one C escape sequence starting at `src[pos]` (the byte after `\\`), advancing `pos`.
 @NoGC
 fun ParseCEscape(src: String, var pos: I64) -> I64 {
-	if pos >= src.Len() { return 0 }
+	if pos >= src.Len() {
+		return 0
+	}
 	let e = src.ByteAt(pos)
 	pos += 1
-	if e == b'n' { return 10 }
-	if e == b'r' { return 13 }
-	if e == b't' { return 9 }
-	if e == b'a' { return 7 }
-	if e == b'b' { return 8 }
-	if e == b'f' { return 12 }
-	if e == b'v' { return 11 }
-	if e == b'\\' { return 92 }
-	if e == b'\'' { return 39 }
-	if e == b'"' { return 34 }
-	if e == b'?' { return 63 }
+	if e == b'n' {
+		return 10
+	}
+	if e == b'r' {
+		return 13
+	}
+	if e == b't' {
+		return 9
+	}
+	if e == b'a' {
+		return 7
+	}
+	if e == b'b' {
+		return 8
+	}
+	if e == b'f' {
+		return 12
+	}
+	if e == b'v' {
+		return 11
+	}
+	if e == b'\\' {
+		return 92
+	}
+	if e == b'\'' {
+		return 39
+	}
+	if e == b'"' {
+		return 34
+	}
+	if e == b'?' {
+		return 63
+	}
 	if e == b'x' {
 		var v: I64 = 0
 		var digits = 0
 		for pos < src.Len() {
 			let h = HexDigitVal(src.ByteAt(pos))
-			if h < 0 { break }
+			if h < 0 {
+				break
+			}
 			if v <= 0x7FFFFF {
 				v = v * 16 + h
 			}
 			pos += 1
 			digits += 1
 		}
-		if digits == 0 { return b'x' as I64 }
+		if digits == 0 {
+			return b'x' as I64
+		}
 		return v & 0xFF
 	}
 	if e >= b'0' && e <= b'7' {
@@ -390,7 +460,9 @@ fun ParseCEscape(src: String, var pos: I64) -> I64 {
 		var count = 1
 		for count < 3 && pos < src.Len() {
 			let c = src.ByteAt(pos)
-			if c < b'0' || c > b'7' { break }
+			if c < b'0' || c > b'7' {
+				break
+			}
 			v = v * 8 + (c - b'0') as I64
 			pos += 1
 			count += 1
@@ -512,7 +584,7 @@ def ConstExprParser {
 		for self.ok {
 			if self.Match2(b'<', b'<') {
 				let rhs = self.ParseAdd()
-				lhs = (lhs as U64 << (rhs & 63) as U64) as I64
+				lhs = ((lhs as U64) << ((rhs & 63) as U64)) as I64
 			} else if self.Match2(b'>', b'>') {
 				let rhs = self.ParseAdd()
 				lhs = lhs >> (rhs & 63)
@@ -573,7 +645,9 @@ def ConstExprParser {
 		for i < n && (self.src.ByteAt(i) == b' ' || self.src.ByteAt(i) == b'\t') {
 			i += 1
 		}
-		if i >= n || !IsIdentStart(self.src.ByteAt(i)) { return false }
+		if i >= n || !IsIdentStart(self.src.ByteAt(i)) {
+			return false
+		}
 		var wordCount: I64 = 0
 		var firstWord = ""
 		for i < n {
@@ -597,17 +671,26 @@ def ConstExprParser {
 				return false
 			}
 		}
-		if wordCount == 0 { return false }
+		if wordCount == 0 {
+			return false
+		}
 		// After ')', a cast must be followed by an operand start (digit, ident, '(', '-', '~', '+', '\'')
 		for i < n && (self.src.ByteAt(i) == b' ' || self.src.ByteAt(i) == b'\t') {
 			i += 1
 		}
-		if i >= n { return false }
+		if i >= n {
+			return false
+		}
 		let next = self.src.ByteAt(i)
-		let isOperand = IsDigit(next) || IsIdentStart(next) || next == b'(' || next == b'-' || next == b'~' || next == b'+' || next == b'\''
-		if !isOperand { return false }
+		let isOperand = IsDigit(next) || IsIdentStart(next) || next == b'(' || next == b'-' || next == b'~' ||
+			next == b'+' || next == b'\''
+		if !isOperand {
+			return false
+		}
 		// Avoid misclassifying `(KNOWN_CONST)` as a cast
-		if wordCount == 1 && self.consts.Has(firstWord) { return false }
+		if wordCount == 1 && self.consts.Has(firstWord) {
+			return false
+		}
 		true
 	}
 
@@ -624,9 +707,15 @@ def ConstExprParser {
 			}
 			return self.ParseUnary()
 		}
-		if self.Match1(b'+') { return self.ParseUnary() }
-		if self.Match1(b'-') { return 0 - self.ParseUnary() }
-		if self.Match1(b'~') { return ~self.ParseUnary() }
+		if self.Match1(b'+') {
+			return self.ParseUnary()
+		}
+		if self.Match1(b'-') {
+			return 0 - self.ParseUnary()
+		}
+		if self.Match1(b'~') {
+			return ~self.ParseUnary()
+		}
 		if self.Match1(b'!') {
 			let v = self.ParseUnary()
 			return if v == 0 { 1 } else { 0 }
@@ -716,7 +805,9 @@ pub fun EvalCConstExpr(expr: String, consts: Map[String, I64]) -> ?I64 {
 	}
 	let v = p.ParseBitOr()
 	p.SkipWS()
-	if !p.ok || p.pos != expr.Len() { return .None }
+	if !p.ok || p.pos != expr.Len() {
+		return .None
+	}
 	.Some(v)
 }
 
@@ -750,18 +841,27 @@ struct PreprocResult {
 }
 
 fun IsNoiseMacroExpansion(valRaw: String) -> Bool {
-	if valRaw.Len() == 0 { return true }
-	if valRaw == "extern" || valRaw == "const" || valRaw == "inline" || valRaw == "__inline" || valRaw == "__inline__" || valRaw == "static" || valRaw == "noexcept" || valRaw == "__cdecl" || valRaw == "__stdcall" || valRaw == "__fastcall" || valRaw == "WINAPI" || valRaw == "APIENTRY" {
+	if valRaw.Len() == 0 {
 		return true
 	}
-	if valRaw.StartsWith("__declspec") || valRaw.StartsWith("__attribute__") || valRaw.StartsWith("extern ") || valRaw.StartsWith("noexcept") || valRaw.StartsWith("inline ") {
+	if valRaw == "extern" || valRaw == "const" || valRaw == "inline" || valRaw == "__inline" ||
+			valRaw == "__inline__" || valRaw == "static" || valRaw == "noexcept" ||
+			valRaw == "__cdecl" || valRaw == "__stdcall" || valRaw == "__fastcall" ||
+			valRaw == "WINAPI" || valRaw == "APIENTRY" {
+		return true
+	}
+	if valRaw.StartsWith("__declspec") || valRaw.StartsWith("__attribute__") ||
+			valRaw.StartsWith("extern ") || valRaw.StartsWith("noexcept") ||
+			valRaw.StartsWith("inline ") {
 		return true
 	}
 	false
 }
 
 fun IsCondActive(stack: List[CondFrame]) -> Bool {
-	if stack.Len() == 0 { return true }
+	if stack.Len() == 0 {
+		return true
+	}
 	stack[stack.Len() - 1].curActive
 }
 
@@ -918,7 +1018,7 @@ def PreprocCondParser {
 		for true {
 			if self.Match2(b'<', b'<') {
 				let rhs = self.ParseAdd()
-				lhs = (lhs as U64 << (rhs & 63) as U64) as I64
+				lhs = ((lhs as U64) << ((rhs & 63) as U64)) as I64
 			} else if self.Match2(b'>', b'>') {
 				let rhs = self.ParseAdd()
 				lhs = lhs >> (rhs & 63)
@@ -967,14 +1067,22 @@ def PreprocCondParser {
 			let v = self.ParseUnary()
 			return if v == 0 { 1 } else { 0 }
 		}
-		if self.Match1(b'~') { return ~self.ParseUnary() }
-		if self.Match1(b'+') { return self.ParseUnary() }
-		if self.Match1(b'-') { return 0 - self.ParseUnary() }
+		if self.Match1(b'~') {
+			return ~self.ParseUnary()
+		}
+		if self.Match1(b'+') {
+			return self.ParseUnary()
+		}
+		if self.Match1(b'-') {
+			return 0 - self.ParseUnary()
+		}
 		self.ParsePrimary()
 	}
 
 	fun SkipParenGroup(var self) {
-		if !self.Match1(b'(') { return }
+		if !self.Match1(b'(') {
+			return
+		}
 		var depth: I64 = 1
 		for self.pos < self.src.Len() && depth > 0 {
 			let c = self.src.ByteAt(self.pos)
@@ -994,11 +1102,14 @@ def PreprocCondParser {
 			_ = self.Match1(b')')
 			return v
 		}
-		if self.pos >= self.src.Len() { return 0 }
+		if self.pos >= self.src.Len() {
+			return 0
+		}
 		let b = self.src.ByteAt(self.pos)
 		if IsDigit(b) {
 			let start = self.pos
-			for self.pos < self.src.Len() && (IsIdentCont(self.src.ByteAt(self.pos)) || self.src.ByteAt(self.pos) == b'\'') {
+			for self.pos < self.src.Len() &&
+					(IsIdentCont(self.src.ByteAt(self.pos)) || self.src.ByteAt(self.pos) == b'\'') {
 				self.pos += 1
 			}
 			return match ParseCIntLiteral(self.src[start..self.pos]) {
@@ -1024,7 +1135,11 @@ def PreprocCondParser {
 				if hasParen {
 					_ = self.Match1(b')')
 				}
-				return if self.definedMacros.GetOr(mName, false) { 1 } else { 0 }
+				return if self.definedMacros.GetOr(mName, false) {
+					1
+				} else {
+					0
+				}
 			}
 			self.SkipWS()
 			// Unknown function-like macro call in #if (e.g. `__has_feature(x)`): treat as 0.
@@ -1136,7 +1251,9 @@ fun TokenizeMacroBody(body: String) -> List[MacroTok] {
 
 fun ResolveMacroParam(tok: MacroTok, argMap: Map[String, String], isVariadic: Bool, vaArgs: String) -> String {
 	if tok.isIdent {
-		if isVariadic && tok.text == "__VA_ARGS__" { return vaArgs }
+		if isVariadic && tok.text == "__VA_ARGS__" {
+			return vaArgs
+		}
 		if let .Some(v) = argMap.Get(tok.text) {
 			return v
 		}
@@ -1203,7 +1320,7 @@ fun SubstituteMacroBody(fm: FuncMacro, args: List[String]) -> String {
 		if !cur.isIdent && !cur.isPaste && cur.text == "#" {
 			let n1 = NextNonWSMacroTok(toks, i + 1)
 			if n1 < toks.Len() && toks[n1].isIdent {
-				let isKnown = fm.isVariadic && toks[n1].text == "__VA_ARGS__" || argMap.Has(toks[n1].text)
+				let isKnown = (fm.isVariadic && toks[n1].text == "__VA_ARGS__") || argMap.Has(toks[n1].text)
 				if isKnown {
 					let raw = ResolveMacroParam(toks[n1], argMap, fm.isVariadic, vaArgs)
 					sb.Append("\"")
@@ -1310,8 +1427,16 @@ fun ParseMacroCallArgs(src: String, openParenPos: I64) -> MacroCallArgsResult {
 	MacroCallArgsResult{ args: args; endPos: openParenPos; ok: false }
 }
 
-fun ExpandMacrosRec(src: String, objMacros: Map[String, ?String], funcMacros: Map[String, ?FuncMacro], expanding: Map[String, Bool], depth: I64) -> String {
-	if depth >= 16 || src.Len() == 0 { return src }
+fun ExpandMacrosRec(
+	src: String,
+	objMacros: Map[String, ?String],
+	funcMacros: Map[String, ?FuncMacro],
+	expanding: Map[String, Bool],
+	depth: I64,
+) -> String {
+	if depth >= 16 || src.Len() == 0 {
+		return src
+	}
 	let sb = StringBuilder.New()
 	let n = src.Len()
 	var i: I64 = 0
@@ -1396,7 +1521,9 @@ fun ExpandMacrosRec(src: String, objMacros: Map[String, ?String], funcMacros: Ma
 		sb.AppendByte(b)
 		i += 1
 	}
-	if !changed { return src }
+	if !changed {
+		return src
+	}
 	sb.Build()
 }
 
@@ -1487,7 +1614,9 @@ fun PreprocessHeader(rawSrc: String) -> PreprocResult {
 				continue
 			}
 
-			if !IsCondActive(condStack) { continue }
+			if !IsCondActive(condStack) {
+				continue
+			}
 
 			if rest.StartsWith("undef ") || rest.StartsWith("undef\t") {
 				let sym = rest[5..rest.Len()].Trim()
@@ -1511,7 +1640,9 @@ fun PreprocessHeader(rawSrc: String) -> PreprocResult {
 				for i < body.Len() && IsIdentCont(body.ByteAt(i)) {
 					i += 1
 				}
-				if i == 0 { continue }
+				if i == 0 {
+					continue
+				}
 				let name = body[0..i]
 				definedMacros.Set(name, true)
 				// Function-like macro: `#define FOO(x, ...) ...` (no whitespace before `(`)
@@ -1682,7 +1813,10 @@ fun LexC(src: String) -> List[CTok] {
 		}
 		if i + 1 < n {
 			let b2 = src.ByteAt(i + 1)
-			if b == b'<' && b2 == b'<' || b == b'>' && b2 == b'>' || b == b'=' && b2 == b'=' || b == b'!' && b2 == b'=' || b == b'<' && b2 == b'=' || b == b'>' && b2 == b'=' || b == b'&' && b2 == b'&' || b == b'|' && b2 == b'|' {
+			if (b == b'<' && b2 == b'<') || (b == b'>' && b2 == b'>') ||
+					(b == b'=' && b2 == b'=') || (b == b'!' && b2 == b'=') ||
+					(b == b'<' && b2 == b'=') || (b == b'>' && b2 == b'=') ||
+					(b == b'&' && b2 == b'&') || (b == b'|' && b2 == b'|') {
 				toks.Push(CTok{ kind: .Sym; text: src[i..i + 2]; intVal: 0 })
 				i += 2
 				continue
@@ -1699,21 +1833,37 @@ fun LexC(src: String) -> List[CTok] {
 
 fun IsNoiseQualifier(s: String) -> Bool {
 	match s {
-		"const" | "volatile" | "restrict" | "__restrict" | "__restrict__" | "extern" | "static" | "inline" | "__inline" | "__inline__" | "register" | "auto" | "_Nonnull" | "_Nullable" | "_Null_unspecified" | "_Noreturn" | "noexcept" | "WINAPI" | "APIENTRY" | "CALLBACK" | "__cdecl" | "__stdcall" | "__fastcall" | "CDECL" | "STDCALL" | "RLAPI" | "RMAPI" | "SDL_DECLSPEC" | "SDLCALL" | "SDL_FORCE_INLINE" | "SDL_MALLOC" | "SDL_RETURNS_NONNULL" | "SDL_PRINTF_FORMAT_STRING" | "SDL_SCANF_FORMAT_STRING" | "ZSTDLIB_API" | "ZSTDLIB_VISIBLE" | "ZSTDLIB_STATIC_API" | "ZSTDLIB_HIDDEN" | "ZSTD_API" | "EXPORT" | "DLL_EXPORT" | "DLLEXPORT" | "DLLIMPORT" | "DLLCALL" | "AL_API" | "ALC_API" | "AL_APIENTRY" | "ALC_APIENTRY" | "AL_API_NOEXCEPT" | "ALC_API_NOEXCEPT" | "AL_API_NOEXCEPT17" | "ALC_API_NOEXCEPT17" | "WEBP_EXTERN" | "WEBP_NODISCARD" | "WGPU_EXPORT" | "WGPU_FUNCTION_ATTRIBUTE" | "WGPU_NULLABLE" | "WGPU_OBJECT_ATTRIBUTE" | "WGPU_ENUM_ATTRIBUTE" | "WGPU_STRUCTURE_ATTRIBUTE" | "MA_API" => true
+		"const" | "volatile" | "restrict" | "__restrict" | "__restrict__" | "extern" |
+			"static" | "inline" | "__inline" | "__inline__" | "register" | "auto" | "_Nonnull" |
+			"_Nullable" | "_Null_unspecified" | "_Noreturn" | "noexcept" | "WINAPI" | "APIENTRY" |
+			"CALLBACK" | "__cdecl" | "__stdcall" | "__fastcall" | "CDECL" | "STDCALL" | "RLAPI" |
+			"RMAPI" | "SDL_DECLSPEC" | "SDLCALL" | "SDL_FORCE_INLINE" | "SDL_MALLOC" |
+			"SDL_RETURNS_NONNULL" | "SDL_PRINTF_FORMAT_STRING" | "SDL_SCANF_FORMAT_STRING" |
+			"ZSTDLIB_API" | "ZSTDLIB_VISIBLE" | "ZSTDLIB_STATIC_API" | "ZSTDLIB_HIDDEN" |
+			"ZSTD_API" | "EXPORT" | "DLL_EXPORT" | "DLLEXPORT" | "DLLIMPORT" | "DLLCALL" |
+			"AL_API" | "ALC_API" | "AL_APIENTRY" | "ALC_APIENTRY" | "AL_API_NOEXCEPT" |
+			"ALC_API_NOEXCEPT" | "AL_API_NOEXCEPT17" | "ALC_API_NOEXCEPT17" | "WEBP_EXTERN" |
+			"WEBP_NODISCARD" | "WGPU_EXPORT" | "WGPU_FUNCTION_ATTRIBUTE" | "WGPU_NULLABLE" |
+			"WGPU_OBJECT_ATTRIBUTE" | "WGPU_ENUM_ATTRIBUTE" | "WGPU_STRUCTURE_ATTRIBUTE" | "MA_API" => true
 		_ => false
 	}
 }
 
 fun IsNoiseMacroWithArgs(s: String) -> Bool {
 	match s {
-		"__attribute__" | "__declspec" | "_Alignas" | "noexcept" | "ZSTD_DEPRECATED" | "SDL_IN_BYTECAP" | "SDL_OUT_BYTECAP" | "SDL_INOUT_Z_CAP" | "SDL_OUT_Z_BYTECAP" | "SDL_PRINTF_VARARG_FUNC" | "SDL_PRINTF_VARARG_FUNCV" | "SDL_SCANF_VARARG_FUNC" | "SDL_ALLOC_SIZE" | "SDL_ALLOC_SIZE2" | "SDL_ACQUIRE" | "SDL_RELEASE" | "DEPRECATED" | "WEBP_DEPRECATED" | "AL_DEPRECATED" | "WGPU_DEPRECATED" => true
+		"__attribute__" | "__declspec" | "_Alignas" | "noexcept" | "ZSTD_DEPRECATED" |
+			"SDL_IN_BYTECAP" | "SDL_OUT_BYTECAP" | "SDL_INOUT_Z_CAP" | "SDL_OUT_Z_BYTECAP" |
+			"SDL_PRINTF_VARARG_FUNC" | "SDL_PRINTF_VARARG_FUNCV" | "SDL_SCANF_VARARG_FUNC" |
+			"SDL_ALLOC_SIZE" | "SDL_ALLOC_SIZE2" | "SDL_ACQUIRE" | "SDL_RELEASE" | "DEPRECATED" |
+			"WEBP_DEPRECATED" | "AL_DEPRECATED" | "WGPU_DEPRECATED" => true
 		_ => false
 	}
 }
 
 fun IsTypeKeyword(s: String) -> Bool {
 	match s {
-		"void" | "bool" | "_Bool" | "char" | "short" | "int" | "long" | "signed" | "unsigned" | "float" | "double" | "struct" | "union" | "enum" => true
+		"void" | "bool" | "_Bool" | "char" | "short" | "int" | "long" | "signed" | "unsigned" |
+			"float" | "double" | "struct" | "union" | "enum" => true
 		_ => false
 	}
 }
@@ -1746,13 +1896,17 @@ struct CParser {
 
 def CParser {
 	fun Cur(self) -> CTok {
-		if self.pos < self.toks.Len() { return self.toks[self.pos] }
+		if self.pos < self.toks.Len() {
+			return self.toks[self.pos]
+		}
 		CTok{ kind: .Eof; text: ""; intVal: 0 }
 	}
 
 	fun Peek(self, offset: I64) -> CTok {
 		let idx = self.pos + offset
-		if idx >= 0 && idx < self.toks.Len() { return self.toks[idx] }
+		if idx >= 0 && idx < self.toks.Len() {
+			return self.toks[idx]
+		}
 		CTok{ kind: .Eof; text: ""; intVal: 0 }
 	}
 
@@ -1794,7 +1948,9 @@ def CParser {
 	}
 
 	fun SkipBalanced(var self, openSym: String, closeSym: String) {
-		if !self.IsSym(openSym) { return }
+		if !self.IsSym(openSym) {
+			return
+		}
 		var depth: I64 = 0
 		for !self.IsEof() {
 			if self.IsSym(openSym) {
@@ -1803,7 +1959,9 @@ def CParser {
 			} else if self.IsSym(closeSym) {
 				depth -= 1
 				self.pos += 1
-				if depth <= 0 { break }
+				if depth <= 0 {
+					break
+				}
 			} else {
 				self.pos += 1
 			}
@@ -1852,7 +2010,9 @@ def CParser {
 	/// Returns true when positioned at `([CallConv...] * ...)` of a function-pointer declarator.
 
 	fun IsFuncPtrParenStart(self) -> Bool {
-		if !self.IsSym("(") { return false }
+		if !self.IsSym("(") {
+			return false
+		}
 		var off: I64 = 1
 		for true {
 			let tok = self.Peek(off)
@@ -1929,7 +2089,9 @@ def CParser {
 	}
 
 	fun RegisterRecord(var self, rec: CRecord) {
-		if rec.name.Len() == 0 { return }
+		if rec.name.Len() == 0 {
+			return
+		}
 		if let .Some(idx) = self.recordIndex.Get(rec.name) {
 			// Upgrade opaque forward declaration when full definition arrives.
 			if self.ir.records[idx].isOpaque && !rec.isOpaque {
@@ -1950,20 +2112,26 @@ def CParser {
 		var bracketDepth: I64 = 0
 		for !self.IsEof() {
 			if parenDepth == 0 && bracketDepth == 0 {
-				if self.IsSym(stop1) || stop2.Len() > 0 && self.IsSym(stop2) { break }
+				if self.IsSym(stop1) || (stop2.Len() > 0 && self.IsSym(stop2)) {
+					break
+				}
 			}
 			if self.IsSym("(") {
 				parenDepth += 1
 			}
 			if self.IsSym(")") {
-				if parenDepth == 0 { break }
+				if parenDepth == 0 {
+					break
+				}
 				parenDepth -= 1
 			}
 			if self.IsSym("[") {
 				bracketDepth += 1
 			}
 			if self.IsSym("]") {
-				if bracketDepth == 0 { break }
+				if bracketDepth == 0 {
+					break
+				}
 				bracketDepth -= 1
 			}
 			let t = self.Advance()
@@ -1982,7 +2150,9 @@ def CParser {
 
 	fun ParseBaseType(var self) -> ?^CType {
 		self.SkipQualifiers()
-		if self.IsEof() { return .None }
+		if self.IsEof() {
+			return .None
+		}
 
 		// Handle `struct Foo`, `union Foo`, `enum Foo`
 		if self.IsIdent("struct") || self.IsIdent("union") || self.IsIdent("enum") {
@@ -2004,7 +2174,9 @@ def CParser {
 					}
 					self.ir.enums.Push(CEnum{ name: ""; items: items })
 				}
-				if tag.Len() > 0 { return .Some(box CType.Named(tag)) }
+				if tag.Len() > 0 {
+					return .Some(box CType.Named(tag))
+				}
 				return .Some(box CType.Int)
 			}
 			let isUnion = kw == "union"
@@ -2101,29 +2273,57 @@ def CParser {
 		}
 
 		if matchedAny {
-			if hasVoid { return .Some(box CType.Void) }
-			if hasBool { return .Some(box CType.Bool) }
-			if hasFloat { return .Some(box CType.Float) }
+			if hasVoid {
+				return .Some(box CType.Void)
+			}
+			if hasBool {
+				return .Some(box CType.Bool)
+			}
+			if hasFloat {
+				return .Some(box CType.Float)
+			}
 			if hasDouble {
-				if longCount >= 1 { return .Some(box CType.LongDouble) }
+				if longCount >= 1 {
+					return .Some(box CType.LongDouble)
+				}
 				return .Some(box CType.Double)
 			}
 			if hasChar {
-				if isUnsigned { return .Some(box CType.UChar) }
-				if isSigned { return .Some(box CType.SChar) }
+				if isUnsigned {
+					return .Some(box CType.UChar)
+				}
+				if isSigned {
+					return .Some(box CType.SChar)
+				}
 				return .Some(box CType.Char)
 			}
 			if shortCount > 0 {
-				return .Some(if isUnsigned { box CType.UShort } else { box CType.Short })
+				return .Some(if isUnsigned {
+					box CType.UShort
+				} else {
+					box CType.Short
+				})
 			}
 			if longCount >= 2 {
-				return .Some(if isUnsigned { box CType.ULongLong } else { box CType.LongLong })
+				return .Some(if isUnsigned {
+					box CType.ULongLong
+				} else {
+					box CType.LongLong
+				})
 			}
 			if longCount == 1 {
-				return .Some(if isUnsigned { box CType.ULong } else { box CType.Long })
+				return .Some(if isUnsigned {
+					box CType.ULong
+				} else {
+					box CType.Long
+				})
 			}
 			if hasInt || isSigned || isUnsigned {
-				return .Some(if isUnsigned { box CType.UInt } else { box CType.Int })
+				return .Some(if isUnsigned {
+					box CType.UInt
+				} else {
+					box CType.Int
+				})
 			}
 		}
 
@@ -2183,7 +2383,9 @@ def CParser {
 
 	fun ParseEnumBody(var self) -> List[CEnumItem] {
 		let items: List[CEnumItem] = []
-		if !self.ExpectSym("{") { return items }
+		if !self.ExpectSym("{") {
+			return items
+		}
 		var nextVal: I64 = 0
 		var nextUnsigned = false
 		var nextU64 = false
@@ -2191,7 +2393,9 @@ def CParser {
 		var prevName = ""
 		for !self.IsEof() && !self.IsSym("}") {
 			self.SkipQualifiers()
-			if self.IsSym("}") { break }
+			if self.IsSym("}") {
+				break
+			}
 			match self.Cur().kind {
 				.Ident => {
 					let itemName = self.Advance().text
@@ -2208,7 +2412,11 @@ def CParser {
 							}
 							.None => {
 								if self.semanticErr.Len() == 0 {
-									let what = if HasOverflowingIntLiteral(er.raw) { "overflows 64-bit integer range" } else { "is not a valid integer constant expression" }
+									let what = if HasOverflowingIntLiteral(er.raw) {
+										"overflows 64-bit integer range"
+									} else {
+										"is not a valid integer constant expression"
+									}
 									self.semanticErr = "enum constant `" + itemName + "` " + what + ": " + er.raw
 								}
 								nextVal = 0
@@ -2217,10 +2425,11 @@ def CParser {
 							}
 						}
 					} else if havePrev {
-						let alreadyMax = nextUnsigned && nextVal == -1 || nextVal == 9223372036854775807
+						let alreadyMax = (nextUnsigned && nextVal == -1) || nextVal == 9223372036854775807
 						if alreadyMax {
 							if self.semanticErr.Len() == 0 {
-								self.semanticErr = "enum constant `" + itemName + "` overflows 64-bit integer range after `" + prevName + "`"
+								self.semanticErr = "enum constant `" + itemName +
+									"` overflows 64-bit integer range after `" + prevName + "`"
 							}
 							nextVal = 0
 						} else {
@@ -2318,7 +2527,9 @@ def CParser {
 				params.Push(CParam{ name: pName; ty: finalTy })
 			}
 			self.SkipQualifiers()
-			if !self.ExpectSym(",") { break }
+			if !self.ExpectSym(",") {
+				break
+			}
 		}
 		_ = self.ExpectSym(")")
 		ParamListResult{ params: params; isVariadic: isVariadic }
@@ -2332,7 +2543,9 @@ def CParser {
 		}
 		for !self.IsEof() && !self.IsSym("}") {
 			self.SkipQualifiers()
-			if self.IsSym("}") { break }
+			if self.IsSym("}") {
+				break
+			}
 			if self.IsSym(";") {
 				self.pos += 1
 				continue
@@ -2398,7 +2611,9 @@ def CParser {
 						fields.Push(CField{ name: fName; ty: arrTy })
 					}
 					self.SkipQualifiers()
-					if !self.ExpectSym(",") { break }
+					if !self.ExpectSym(",") {
+						break
+					}
 				}
 				_ = self.ExpectSym(";")
 				continue
@@ -2452,7 +2667,9 @@ def CParser {
 					}
 				}
 				self.SkipQualifiers()
-				if !self.ExpectSym(",") { break }
+				if !self.ExpectSym(",") {
+					break
+				}
 			}
 			_ = self.ExpectSym(";")
 		}
@@ -2679,7 +2896,9 @@ def CParser {
 			}
 
 			self.SkipQualifiers()
-			if self.IsEof() || self.IsSym("}") || self.IsSym(";") { continue }
+			if self.IsEof() || self.IsSym("}") || self.IsSym(";") {
+				continue
+			}
 
 			if self.IsIdent("typedef") {
 				self.ParseTypedef()
@@ -2796,7 +3015,9 @@ def CParser {
 					continue
 				}
 				if self.semanticErr.Len() == 0 {
-					self.semanticErr = "static const `" + funcName + "` has an invalid or overflowing integer constant expression: " + exprRes.raw
+					self.semanticErr = "static const `" + funcName +
+						"` has an invalid or overflowing integer constant expression: " +
+						exprRes.raw
 				}
 				self.SkipToStatementEnd()
 				continue
@@ -2895,7 +3116,9 @@ pub fun PropagateOpaqueRecords(ir: HeaderIr) {
 /// Parses C header source text into a `HeaderIr` using the built-in zero-dependency C parser.
 pub fun ParseCHeader(src: String) -> HeaderIr ! BindgenError {
 	let pre = PreprocessHeader(src)
-	if pre.err.Len() > 0 { return .Err(BindgenError.New("parse", pre.err)) }
+	if pre.err.Len() > 0 {
+		return .Err(BindgenError.New("parse", pre.err))
+	}
 	let toks = LexC(pre.cleanCode)
 	var parser = CParser{
 		toks: toks
