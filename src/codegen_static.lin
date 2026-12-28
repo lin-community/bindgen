@@ -6,10 +6,25 @@ const HEX_DIGITS: Slice[U8] = b"0123456789ABCDEF"
 
 /// Escapes a string value for embedding in a Lin double-quoted string literal.
 pub fun EscapeLinString(s: String) -> String {
-	let sb = StringBuilder.WithCapacity(s.Len())
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var needsEscape = false
 	var i: I64 = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
+	for i < n {
+		let b = bs[i]
+		if b == b'"' || b == b'\\' || b == b'\n' || b == b'\r' || b == b'\t' || b == b'$' {
+			needsEscape = true
+			break
+		}
+		i += 1
+	}
+	if !needsEscape {
+		return s
+	}
+	let sb = StringBuilder.WithCapacity(n + 8)
+	i = 0
+	for i < n {
+		let b = bs[i]
 		if b == b'"' {
 			sb.Append(#"\""#)
 		} else if b == b'\\' {

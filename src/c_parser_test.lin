@@ -618,3 +618,197 @@ fun TestInvalidArrayDimensionsRejected(t: ^testing.Test) {
 		.Err(e) => t.Fail("valid array dimension rejected: " + e.ToString())
 	}
 }
+
+@Test
+fun TestComplexCDeclarationsNestedFuncPtrsAndAnonRecords(t: ^testing.Test) {
+	let hdr = """
+		typedef long MyLong;
+		typedef MyLong MyLongAlias;
+		typedef int (*(*FactoryFn)(int))(const char *);
+		typedef void (**DoubleCbPtr)(int);
+
+		typedef struct ComplexBox {
+			const char * const * restrict * triple_ptr;
+			int (*handlers[4])(void *ctx);
+			struct {
+				int tag;
+				union {
+					float fval;
+					int ival;
+				};
+			} items[3];
+		} ComplexBox;
+
+		typedef struct PortablePacket {
+			uint32_t magic;
+			uint64_t seq;
+			uint8_t flags;
+		} PortablePacket;
+
+		typedef struct AbiDivergent {
+			MyLongAlias count;
+			void *ctx;
+		} AbiDivergent;
+
+		void (*get_handler(int sig, void (*cb)(int)))(int);
+		int copy_buf(const int * restrict src, int * restrict dst, size_t n);
+		"""
+	let ir = match ParseCHeader(hdr) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ParseCHeader failed: " + e.ToString())
+			return
+		}
+	}
+
+	// 1. Nested function pointer typedef `FactoryFn` returns `FuncPtr(Int, [Pointer(Char)])`.
+	var foundFactory = false
+	var foundDoubleCb = false
+	for td in ir.typedefs {
+		if td.name == "FactoryFn" {
+			foundFactory = true
+			match *td.target {
+				.FuncPtr(retTy, params) => {
+					t.Equal(params.Len(), 1)
+					match *retTy {
+						.FuncPtr(_, innerParams) => t.Equal(innerParams.Len(), 1)
+						_ => t.Fail("FactoryFn return type should be nested FuncPtr")
+					}
+				}
+				_ => t.Fail("FactoryFn should be FuncPtr")
+			}
+		} else if td.name == "DoubleCbPtr" {
+			foundDoubleCb = true
+			match *td.target {
+				.Pointer(inner) => match *inner {
+					.FuncPtr(_, params) => t.Equal(params.Len(), 1)
+					_ => t.Fail("DoubleCbPtr inner type should be FuncPtr")
+				}
+				_ => t.Fail("DoubleCbPtr should be Pointer(FuncPtr)")
+			}
+		}
+	}
+	t.Assert(foundFactory, "FactoryFn typedef parsed")
+	t.Assert(foundDoubleCb, "DoubleCbPtr typedef parsed")
+
+	// 2. Top-level function returning a function pointer `get_handler`.
+	var foundGetHandler = false
+	for fn in ir.funcs {
+		if fn.name == "get_handler" {
+			foundGetHandler = true
+			t.Equal(fn.params.Len(), 2)
+			match *fn.ret {
+				.FuncPtr(_, retParams) => t.Equal(retParams.Len(), 1)
+				_ => t.Fail("get_handler should return FuncPtr")
+			}
+		}
+	}
+	t.Assert(foundGetHandler, "get_handler parsed")
+
+	// 3. ComplexBox fields: triple pointer, array[4] of func ptrs, items[3] of anonymous struct w/ nested union.
+	var foundComplex = false
+	for rec in ir.records {
+		if rec.name == "ComplexBox" {
+			foundComplex = true
+			t.Equal(rec.fields.Len(), 3)
+			// triple_ptr: ***char
+			match *rec.fields[0].ty {
+				.Pointer(p1) => match *p1 {
+					.Pointer(p2) => match *p2 {
+						.Pointer(_) => {}
+						_ => t.Fail("triple_ptr level 3 should be Pointer")
+					}
+					_ => t.Fail("triple_ptr level 2 should be Pointer")
+				}
+				_ => t.Fail("triple_ptr level 1 should be Pointer")
+			}
+			// handlers[4]: Array(FuncPtr, 4)
+			match *rec.fields[1].ty {
+				.Array(elem, len) => {
+					t.Equal(len, 4)
+					match *elem {
+						.FuncPtr(_, _) => {}
+						_ => t.Fail("handlers element should be FuncPtr")
+					}
+				}
+				_ => t.Fail("handlers should be Array[FuncPtr, 4]")
+			}
+			// items[3]: Array(Named(__anon_*), 3)
+			match *rec.fields[2].ty {
+				.Array(_, len) => t.Equal(len, 3)
+				_ => t.Fail("items should be Array[anon, 3]")
+			}
+		}
+	}
+	t.Assert(foundComplex, "ComplexBox parsed")
+
+	// 4. Multi-hop typedef chain resolution + cycle rejection.
+	let tdMap = BuildTypedefMap(ir)
+	match ResolveTypedefChain(CType.Named("MyLongAlias"), tdMap, 16) {
+		.Ok(.Long) => {}
+		_ => t.Fail("MyLongAlias should resolve through MyLong to CType.Long")
+	}
+	let cyclic: Map[String, ^CType] = [:]
+	cyclic.Set("A", box CType.Named("B"))
+	cyclic.Set("B", box CType.Named("A"))
+	match ResolveTypedefChain(CType.Named("A"), cyclic, 16) {
+		.Err(e) => t.Assert(e.message.Contains("cyclic"))
+		.Ok(_) => t.Fail("cyclic typedef must be rejected")
+	}
+
+	// 5. Cross-platform C ABI layout & alignment checks (LP64 vs LLP64 vs ILP32).
+	// PortablePacket: u32(0..4) + pad(4..8) + u64(8..16) + u8(16..17) + tail pad(17..24) = 24B, align 8 on ALL ABIs.
+	let pLp64 = match ComputeTypeLayout(CType.Named("PortablePacket"), ir, .Lp64) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pIlp32 = match ComputeTypeLayout(CType.Named("PortablePacket"), ir, .Ilp32) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(pLp64.size, 24)
+	t.Equal(pLp64.align, 8)
+	t.Equal(pIlp32.size, 24)
+	t.Equal(pIlp32.align, 8)
+
+	// AbiDivergent: MyLongAlias (long) + void*: LP64 = 16B/8, LLP64 = 16B/8 (4B + 4B pad + 8B), ILP32 = 8B/4.
+	let dLp64 = match ComputeTypeLayout(CType.Named("AbiDivergent"), ir, .Lp64) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let dIlp32 = match ComputeTypeLayout(CType.Named("AbiDivergent"), ir, .Ilp32) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(dLp64.size, 16)
+	t.Equal(dLp64.align, 8)
+	t.Equal(dIlp32.size, 8)
+	t.Equal(dIlp32.align, 4)
+
+	// CheckCrossPlatformAlignment flags AbiDivergent & ComplexBox, NOT PortablePacket.
+	let warns = CheckCrossPlatformAlignment(ir)
+	var warnedDivergent = false
+	var warnedPortable = false
+	for w in warns {
+		if w.recordName == "AbiDivergent" {
+			warnedDivergent = true
+		}
+		if w.recordName == "PortablePacket" {
+			warnedPortable = true
+		}
+	}
+	t.Assert(warnedDivergent, "AbiDivergent should trigger cross-platform alignment warning")
+	t.Assert(!warnedPortable, "PortablePacket must NOT trigger cross-platform alignment warning")
+}

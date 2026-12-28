@@ -1,0 +1,303 @@
+//! Cross-platform C ABI layout, `typedef` chain resolution, and alignment validation
+//! across LP64 (Linux/macOS 64-bit), LLP64 (Windows 64-bit), and ILP32 (WASM32 / 32-bit).
+
+/// C target ABI data model used for struct/union size and alignment computation.
+pub enum CTargetAbi {
+	/// 64-bit Unix/Linux/macOS (`long` = 8B, pointers = 8B).
+	Lp64
+	/// 64-bit Windows (`long` = 4B, pointers = 8B).
+	Llp64
+	/// 32-bit / WASM32 (`long` = 4B, pointers = 4B).
+	Ilp32
+}
+
+def CTargetAbi {
+	/// Returns a stable ABI label.
+	pub fun Name(self) -> String {
+		match self {
+			.Lp64 => "LP64"
+			.Llp64 => "LLP64"
+			.Ilp32 => "ILP32"
+		}
+	}
+
+	/// Size and alignment of `void*` / `size_t` / `uintptr_t` in bytes.
+	pub fun PointerSize(self) -> I64 {
+		match self {
+			.Lp64 => 8
+			.Llp64 => 8
+			.Ilp32 => 4
+		}
+	}
+
+	/// Size and alignment of C `long` / `unsigned long` in bytes.
+	pub fun LongSize(self) -> I64 {
+		match self {
+			.Lp64 => 8
+			.Llp64 => 4
+			.Ilp32 => 4
+		}
+	}
+}
+
+/// Computed C ABI size and alignment in bytes for a type.
+pub struct CLayout {
+	pub size: I64
+	pub align: I64
+	pub isOpaque: Bool
+}
+
+/// Diagnostic emitted when a non-opaque C record's size or alignment diverges across target ABIs.
+pub struct LayoutWarning {
+	pub recordName: String
+	pub lp64Size: I64
+	pub llp64Size: I64
+	pub ilp32Size: I64
+	pub lp64Align: I64
+	pub llp64Align: I64
+	pub ilp32Align: I64
+	pub message: String
+}
+
+/// Builds a lookup map of `typedef` name -> target `^CType` from `ir`.
+pub fun BuildTypedefMap(ir: HeaderIr) -> Map[String, ^CType] {
+	let m: Map[String, ^CType] = Map[String, ^CType].WithCapacity(ir.typedefs.Len())
+	for td in ir.typedefs {
+		if td.name.Len() > 0 {
+			m.Set(td.name, td.target)
+		}
+	}
+	m
+}
+
+/// Resolves a `typedef` chain (e.g. `A -> B -> C -> *I32`) up to `maxDepth`,
+/// returning an error if a cycle or excessive chain depth is detected.
+pub fun ResolveTypedefChain(ty: CType, typedefs: Map[String, ^CType], maxDepth: I64) -> CType ! BindgenError {
+	let limit = if maxDepth > 0 { maxDepth } else { 32 }
+	var cur = ty
+	var depth: I64 = 0
+	let visited: Set[String] = []
+	for depth < limit {
+		match cur {
+			.Named(name) => {
+				if visited.Has(name) {
+					return .Err(BindgenError.New("layout", "cyclic typedef chain involving `" + name + "`"))
+				}
+				match typedefs.Get(name) {
+					.Some(next) => {
+						visited.Add(name)
+						cur = *next
+						depth += 1
+					}
+					.None => return .Ok(cur)
+				}
+			}
+			_ => return .Ok(cur)
+		}
+	}
+	.Err(BindgenError.New("layout", "typedef chain exceeded maximum depth"))
+}
+
+fun AlignUp(offset: I64, align: I64) -> I64 ! BindgenError {
+	if align <= 1 {
+		return .Ok(offset)
+	}
+	let rem = offset % align
+	if rem == 0 {
+		return .Ok(offset)
+	}
+	let add = align - rem
+	if offset > 0x3FFFFFFFFFFFFFFF - add {
+		return .Err(BindgenError.New("layout", "struct size overflow during alignment"))
+	}
+	.Ok(offset + add)
+}
+
+fun ComputeTypeLayoutRec(
+	ty: CType,
+	typedefs: Map[String, ^CType],
+	records: Map[String, CRecord],
+	enums: Set[String],
+	abi: CTargetAbi,
+	activeRecords: Set[String],
+	depth: I64,
+) -> CLayout ! BindgenError {
+	if depth > 64 {
+		return .Err(BindgenError.New("layout", "type layout nesting depth exceeded"))
+	}
+	let resolved = try ResolveTypedefChain(ty, typedefs, 32)
+	match resolved {
+		.Void => .Ok(CLayout{ size: 0; align: 1; isOpaque: true })
+		.Bool | .Char | .SChar | .UChar | .I8 | .U8 => .Ok(CLayout{ size: 1; align: 1; isOpaque: false })
+		.Short | .UShort | .I16 | .U16 => .Ok(CLayout{ size: 2; align: 2; isOpaque: false })
+		.Int | .UInt | .I32 | .U32 | .Float => .Ok(CLayout{ size: 4; align: 4; isOpaque: false })
+		.Long | .ULong => {
+			let sz = abi.LongSize()
+			.Ok(CLayout{ size: sz; align: sz; isOpaque: false })
+		}
+		.LongLong | .ULongLong | .I64 | .U64 | .Double => .Ok(CLayout{ size: 8; align: 8; isOpaque: false })
+		.LongDouble => {
+			let sz = if abi.PointerSize() == 8 { 16 } else { 8 }
+			.Ok(CLayout{ size: sz; align: sz; isOpaque: false })
+		}
+		.Size | .SSize | .IntPtr | .UIntPtr | .Pointer(_) | .FuncPtr(_, _) => {
+			let psz = abi.PointerSize()
+			.Ok(CLayout{ size: psz; align: psz; isOpaque: false })
+		}
+		.Array(elem, count) => {
+			if count < 0 {
+				return .Err(BindgenError.New("layout", "negative array length"))
+			}
+			let el = try ComputeTypeLayoutRec(*elem, typedefs, records, enums, abi, activeRecords, depth + 1)
+			if el.isOpaque {
+				return .Ok(CLayout{ size: 0; align: el.align; isOpaque: true })
+			}
+			if count > 0 && el.size > 0 && count > 0x3FFFFFFFFFFFFFFF / el.size {
+				return .Err(BindgenError.New("layout", "array size overflow"))
+			}
+			.Ok(CLayout{ size: el.size * count; align: el.align; isOpaque: false })
+		}
+		.Named(name) => {
+			if enums.Has(name) {
+				return .Ok(CLayout{ size: 4; align: 4; isOpaque: false })
+			}
+			match records.Get(name) {
+				.Some(rec) => {
+					if rec.isOpaque || rec.fields.Len() == 0 {
+						return .Ok(CLayout{ size: 0; align: 1; isOpaque: true })
+					}
+					if activeRecords.Has(name) {
+						return .Err(BindgenError.New("layout", "cyclic by-value record inclusion `" + name + "`"))
+					}
+					activeRecords.Add(name)
+					defer {
+						_ = activeRecords.Delete(name)
+					}
+					var maxAlign: I64 = 1
+					if rec.isUnion {
+						var maxSize: I64 = 0
+						for f in rec.fields {
+							let fl = try ComputeTypeLayoutRec(
+								*f.ty,
+								typedefs,
+								records,
+								enums,
+								abi,
+								activeRecords,
+								depth + 1,
+							)
+							if fl.isOpaque {
+								return .Ok(CLayout{ size: 0; align: 1; isOpaque: true })
+							}
+							if fl.align > maxAlign {
+								maxAlign = fl.align
+							}
+							if fl.size > maxSize {
+								maxSize = fl.size
+							}
+						}
+						let totalSize = try AlignUp(maxSize, maxAlign)
+						return .Ok(CLayout{ size: totalSize; align: maxAlign; isOpaque: false })
+					}
+					var offset: I64 = 0
+					for f in rec.fields {
+						let fl = try ComputeTypeLayoutRec(*f.ty, typedefs, records, enums, abi, activeRecords, depth + 1)
+						if fl.isOpaque {
+							return .Ok(CLayout{ size: 0; align: 1; isOpaque: true })
+						}
+						if fl.align > maxAlign {
+							maxAlign = fl.align
+						}
+						offset = try AlignUp(offset, fl.align)
+						if offset > 0x3FFFFFFFFFFFFFFF - fl.size {
+							return .Err(BindgenError.New("layout", "struct size overflow in `" + name + "`"))
+						}
+						offset += fl.size
+					}
+					let totalSize = try AlignUp(offset, maxAlign)
+					.Ok(CLayout{ size: totalSize; align: maxAlign; isOpaque: false })
+				}
+				.None => .Ok(CLayout{ size: 0; align: 1; isOpaque: true })
+			}
+		}
+	}
+}
+
+/// Computes the exact C ABI size and alignment of `ty` under `abi` using `ir`'s records, enums, and typedefs.
+pub fun ComputeTypeLayout(ty: CType, ir: HeaderIr, abi: CTargetAbi) -> CLayout ! BindgenError {
+	let typedefs = BuildTypedefMap(ir)
+	let records: Map[String, CRecord] = Map[String, CRecord].WithCapacity(ir.records.Len())
+	for rec in ir.records {
+		if rec.name.Len() > 0 {
+			records.Set(rec.name, rec)
+		}
+	}
+	let enums: Set[String] = []
+	for en in ir.enums {
+		if en.name.Len() > 0 {
+			enums.Add(en.name)
+		}
+	}
+	let active: Set[String] = []
+	ComputeTypeLayoutRec(ty, typedefs, records, enums, abi, active, 0)
+}
+
+/// Validates every non-opaque C record in `ir` across LP64, LLP64, and ILP32 ABIs,
+/// reporting records whose size or alignment diverges across platforms.
+pub fun CheckCrossPlatformAlignment(ir: HeaderIr) -> List[LayoutWarning] {
+	let typedefs = BuildTypedefMap(ir)
+	let records: Map[String, CRecord] = Map[String, CRecord].WithCapacity(ir.records.Len())
+	for rec in ir.records {
+		if rec.name.Len() > 0 {
+			records.Set(rec.name, rec)
+		}
+	}
+	let enums: Set[String] = []
+	for en in ir.enums {
+		if en.name.Len() > 0 {
+			enums.Add(en.name)
+		}
+	}
+	let warnings: List[LayoutWarning] = []
+	for rec in ir.records {
+		if rec.name.Len() == 0 || rec.isOpaque || rec.fields.Len() == 0 {
+			continue
+		}
+		let active1: Set[String] = []
+		let active2: Set[String] = []
+		let active3: Set[String] = []
+		let ty = CType.Named(rec.name)
+		let lLp64 = match ComputeTypeLayoutRec(ty, typedefs, records, enums, .Lp64, active1, 0) {
+			.Ok(l) => l
+			.Err(_) => continue
+		}
+		let lLlp64 = match ComputeTypeLayoutRec(ty, typedefs, records, enums, .Llp64, active2, 0) {
+			.Ok(l) => l
+			.Err(_) => continue
+		}
+		let lIlp32 = match ComputeTypeLayoutRec(ty, typedefs, records, enums, .Ilp32, active3, 0) {
+			.Ok(l) => l
+			.Err(_) => continue
+		}
+		if lLp64.isOpaque || lLlp64.isOpaque || lIlp32.isOpaque {
+			continue
+		}
+		if lLp64.size != lLlp64.size || lLp64.size != lIlp32.size ||
+				lLp64.align != lLlp64.align || lLp64.align != lIlp32.align {
+			warnings.Push(LayoutWarning{
+				recordName: rec.name
+				lp64Size: lLp64.size
+				llp64Size: lLlp64.size
+				ilp32Size: lIlp32.size
+				lp64Align: lLp64.align
+				llp64Align: lLlp64.align
+				ilp32Align: lIlp32.align
+				message: "record `" + rec.name + "` layout diverges across ABIs: LP64=" +
+					lLp64.size.ToString() + "B/" + lLp64.align.ToString() + ", LLP64=" +
+					lLlp64.size.ToString() + "B/" + lLlp64.align.ToString() + ", ILP32=" +
+					lIlp32.size.ToString() + "B/" + lIlp32.align.ToString()
+			})
+		}
+	}
+	warnings
+}

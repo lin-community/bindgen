@@ -1434,25 +1434,27 @@ fun ExpandMacrosRec(
 	expanding: Map[String, Bool],
 	depth: I64,
 ) -> String {
-	if depth >= 16 || src.Len() == 0 {
+	if depth >= 16 || src.Len() == 0 || (objMacros.Len() == 0 && funcMacros.Len() == 0) {
 		return src
 	}
+	let hasFuncMacros = funcMacros.Len() > 0
+	let hasObjMacros = objMacros.Len() > 0
+	let checkExpanding = depth > 0
 	let sb = StringBuilder.New()
-	let n = src.Len()
+	let bs = src.Bytes()
+	let n = bs.Len()
 	var i: I64 = 0
+	var lastEmit: I64 = 0
 	var changed = false
 	for i < n {
-		let b = src.ByteAt(i)
+		let b = bs[i]
 		if b == b'"' || b == b'\'' {
 			let quote = b
-			sb.AppendByte(b)
 			i += 1
 			for i < n {
-				let c = src.ByteAt(i)
-				sb.AppendByte(c)
+				let c = bs[i]
 				i += 1
 				if c == b'\\' && i < n {
-					sb.AppendByte(src.ByteAt(i))
 					i += 1
 				} else if c == quote {
 					break
@@ -1462,67 +1464,83 @@ fun ExpandMacrosRec(
 		}
 		if IsIdentStart(b) {
 			let start = i
-			for i < n && IsIdentCont(src.ByteAt(i)) {
+			for i < n && IsIdentCont(bs[i]) {
 				i += 1
 			}
 			let ident = src[start..i]
-			if expanding.GetOr(ident, false) {
-				sb.Append(ident)
+			if checkExpanding && expanding.GetOr(ident, false) {
 				continue
 			}
-			if let .Some(fmOpt) = funcMacros.Get(ident) {
-				if let .Some(fm) = fmOpt {
-					// Look ahead past whitespace for `(`
-					var lp = i
-					for lp < n {
-						let wb = src.ByteAt(lp)
-						if wb == b' ' || wb == b'\t' || wb == b'\n' || wb == b'\r' {
-							lp += 1
-						} else {
-							break
+			if hasFuncMacros {
+				if let .Some(fmOpt) = funcMacros.Get(ident) {
+					if let .Some(fm) = fmOpt {
+						// Look ahead past whitespace for `(`
+						var lp = i
+						for lp < n {
+							let wb = bs[lp]
+							if wb == b' ' || wb == b'\t' || wb == b'\n' || wb == b'\r' {
+								lp += 1
+							} else {
+								break
+							}
+						}
+						if lp < n && bs[lp] == b'(' {
+							let callRes = ParseMacroCallArgs(src, lp)
+							if callRes.ok {
+								if !changed {
+									changed = true
+								}
+								if start > lastEmit {
+									sb.Append(src[lastEmit..start])
+								}
+								let substituted = SubstituteMacroBody(fm, callRes.args)
+								expanding.Set(ident, true)
+								let expanded = ExpandMacrosRec(substituted, objMacros, funcMacros, expanding, depth + 1)
+								expanding.Set(ident, false)
+								sb.AppendByte(b' ')
+								sb.Append(expanded)
+								sb.AppendByte(b' ')
+								i = callRes.endPos
+								lastEmit = i
+								continue
+							}
 						}
 					}
-					if lp < n && src.ByteAt(lp) == b'(' {
-						let callRes = ParseMacroCallArgs(src, lp)
-						if callRes.ok {
+				}
+			}
+			if hasObjMacros {
+				if let .Some(repOpt) = objMacros.Get(ident) {
+					if let .Some(rep) = repOpt {
+						if !changed {
 							changed = true
-							let substituted = SubstituteMacroBody(fm, callRes.args)
-							expanding.Set(ident, true)
-							let expanded = ExpandMacrosRec(substituted, objMacros, funcMacros, expanding, depth + 1)
-							expanding.Set(ident, false)
-							sb.Append(" ")
-							sb.Append(expanded)
-							sb.Append(" ")
-							i = callRes.endPos
-							continue
 						}
+						if start > lastEmit {
+							sb.Append(src[lastEmit..start])
+						}
+						if rep.Len() > 0 {
+							expanding.Set(ident, true)
+							let expanded = ExpandMacrosRec(rep, objMacros, funcMacros, expanding, depth + 1)
+							expanding.Set(ident, false)
+							sb.AppendByte(b' ')
+							sb.Append(expanded)
+							sb.AppendByte(b' ')
+						} else {
+							sb.AppendByte(b' ')
+						}
+						lastEmit = i
+						continue
 					}
 				}
 			}
-			if let .Some(repOpt) = objMacros.Get(ident) {
-				if let .Some(rep) = repOpt {
-					changed = true
-					if rep.Len() > 0 {
-						expanding.Set(ident, true)
-						let expanded = ExpandMacrosRec(rep, objMacros, funcMacros, expanding, depth + 1)
-						expanding.Set(ident, false)
-						sb.Append(" ")
-						sb.Append(expanded)
-						sb.Append(" ")
-					} else {
-						sb.Append(" ")
-					}
-					continue
-				}
-			}
-			sb.Append(ident)
 			continue
 		}
-		sb.AppendByte(b)
 		i += 1
 	}
 	if !changed {
 		return src
+	}
+	if lastEmit < n {
+		sb.Append(src[lastEmit..n])
 	}
 	sb.Build()
 }
@@ -1532,8 +1550,8 @@ fun PreprocessHeader(rawSrc: String) -> PreprocResult {
 	let joined = JoinLineContinuations(noComments)
 	let lines = joined.Split("\n")
 
-	let sb = StringBuilder.New()
-	var pendingChunk = StringBuilder.New()
+	let sb = StringBuilder.WithCapacity(joined.Len())
+	var pendingChunk = StringBuilder.WithCapacity(joined.Len())
 	var hasPending = false
 	let consts: List[CConst] = []
 	let constMap: Map[String, I64] = [:]
@@ -1740,8 +1758,8 @@ fun PreprocessHeader(rawSrc: String) -> PreprocResult {
 // --- Lexer ---
 
 fun LexC(src: String) -> List[CTok] {
-	let toks: List[CTok] = []
 	let n = src.Len()
+	let toks: List[CTok] = List[CTok].WithCapacity(n / 4 + 8)
 	var i: I64 = 0
 	for i < n {
 		let b = src.ByteAt(i)
@@ -1881,6 +1899,24 @@ struct ParsedRecordBody {
 struct ExprEvalResult {
 	raw: String
 	value: ?I64
+}
+
+/// Replaces the innermost return type of a nested `FuncPtr` / `Pointer` / `Array` shell.
+fun ReplaceFuncPtrRet(inner: ^CType, newRet: ^CType) -> ^CType {
+	match *inner {
+		.FuncPtr(_, params) => box CType.FuncPtr(newRet, params)
+		.Pointer(sub) => box CType.Pointer(ReplaceFuncPtrRet(sub, newRet))
+		.Array(sub, n) => box CType.Array(ReplaceFuncPtrRet(sub, newRet), n)
+		_ => newRet
+	}
+}
+
+struct ParsedFuncPtr {
+	name: String
+	ty: ^CType
+	isTopLevelFuncReturningPtr: Bool
+	topLevelParams: List[CParam]
+	topLevelVariadic: Bool
 }
 
 struct CParser {
@@ -2027,14 +2063,150 @@ def CParser {
 		false
 	}
 
-	/// Consumes `(` + optional calling-convention identifiers + `*`.
-
-	fun ConsumeFuncPtrParenStar(var self) {
-		_ = self.ExpectSym("(")
-		for !self.IsEof() && !self.IsSym("*") && !self.IsSym(")") {
-			self.pos += 1
+	/// Parses a potentially nested function-pointer declarator starting at `(`:
+	/// - `ret (*name)(p1, p2)`
+	/// - `ret (**name)(p1, p2)` (multi-level pointer to function pointer)
+	/// - `ret (* const * restrict name)(p1, p2)` (qualified multi-level pointers)
+	/// - `ret (*name[4])(p1, p2)` (array of function pointers)
+	/// - `ret (*(*name)(innerParams))(outerParams)` (nested function pointer returning function pointer)
+	/// - `ret (*funcName(innerParams))(outerParams)` (top-level function returning a function pointer)
+	fun ParseFuncPtrDeclarator(var self, retTy: ^CType, depth: I64) -> ParsedFuncPtr {
+		if depth > 8 {
+			return ParsedFuncPtr{
+				name: ""
+				ty: retTy
+				isTopLevelFuncReturningPtr: false
+				topLevelParams: []
+				topLevelVariadic: false
+			}
 		}
-		_ = self.ExpectSym("*")
+		_ = self.ExpectSym("(")
+		// Count pointer stars + qualifiers before the inner declarator or identifier.
+		var starCount: I64 = 0
+		for !self.IsEof() && !self.IsSym(")") {
+			self.SkipQualifiers()
+			if self.ExpectSym("*") {
+				starCount += 1
+				continue
+			}
+			// Calling convention macros like `CALLCONV` before `*`
+			if starCount == 0 {
+				match self.Cur().kind {
+					.Ident => {
+						if self.Peek(1).text == "*" {
+							self.pos += 1
+							continue
+						}
+					}
+					_ => {}
+				}
+			}
+			break
+		}
+		self.SkipQualifiers()
+
+		var name = ""
+		var hasInnerNested = false
+		var innerNested = ParsedFuncPtr{
+			name: ""
+			ty: retTy
+			isTopLevelFuncReturningPtr: false
+			topLevelParams: []
+			topLevelVariadic: false
+		}
+		var hasInnerCallParams = false
+		var innerCallParams: List[CParam] = []
+		var innerCallVariadic = false
+		let innerDims: List[I64] = []
+
+		if self.IsFuncPtrParenStart() {
+			// Nested: `ret (*(*name)(innerParams))(outerParams)`
+			hasInnerNested = true
+			innerNested = self.ParseFuncPtrDeclarator(retTy, depth + 1)
+			name = innerNested.name
+		} else {
+			match self.Cur().kind {
+				.Ident => {
+					name = self.Advance().text
+				}
+				_ => {}
+			}
+			self.SkipQualifiers()
+			if self.IsSym("[") {
+				for self.IsSym("[") {
+					self.pos += 1
+					if self.IsSym("]") {
+						self.pos += 1
+						innerDims.Push(0)
+					} else {
+						let dimRes = self.ParseAndEvalExprRaw("]", "")
+						match dimRes.value {
+							.Some(v) => innerDims.Push(v)
+							.None => innerDims.Push(0)
+						}
+						_ = self.ExpectSym("]")
+					}
+				}
+			} else if self.IsSym("(") {
+				// Top-level function returning a function pointer: `void (*get_handler(int id))(int)`
+				let innerRes = self.ParseParamList()
+				hasInnerCallParams = true
+				innerCallParams = innerRes.params
+				innerCallVariadic = innerRes.isVariadic
+			}
+		}
+
+		self.SkipQualifiers()
+		_ = self.ExpectSym(")")
+		let outerRes = self.ParseParamList()
+		self.SkipTrailingAttrs()
+		let outerParamTypes: List[^CType] = []
+		for fp in outerRes.params {
+			outerParamTypes.Push(fp.ty)
+		}
+
+		// Build outer function pointer type: `outerRet(outerParams)`
+		var outerFnTy: ^CType = box CType.FuncPtr(retTy, outerParamTypes)
+		// Wrap extra pointer stars beyond the single `*` consumed by `FuncPtr` (e.g. `(**cb)(int)`).
+		var extraStars = starCount - 1
+		for extraStars > 0 {
+			outerFnTy = box CType.Pointer(outerFnTy)
+			extraStars -= 1
+		}
+		// Wrap inner array dimensions if present (e.g. `(*handlers[4])(void *)`).
+		var di = innerDims.Len() - 1
+		for di >= 0 {
+			outerFnTy = box CType.Array(outerFnTy, innerDims[di])
+			di -= 1
+		}
+
+		if hasInnerCallParams {
+			return ParsedFuncPtr{
+				name: name
+				ty: outerFnTy
+				isTopLevelFuncReturningPtr: true
+				topLevelParams: innerCallParams
+				topLevelVariadic: innerCallVariadic
+			}
+		}
+		if hasInnerNested {
+			// Replace the placeholder return type inside `innerNested.ty` with `outerFnTy`.
+			let combined = ReplaceFuncPtrRet(innerNested.ty, outerFnTy)
+			return ParsedFuncPtr{
+				name: name
+				ty: combined
+				isTopLevelFuncReturningPtr: false
+				topLevelParams: []
+				topLevelVariadic: false
+			}
+		}
+		ParsedFuncPtr{
+			name: name
+			ty: outerFnTy
+			isTopLevelFuncReturningPtr: false
+			topLevelParams: []
+			topLevelVariadic: false
+		}
 	}
 
 	/// Resolves typedef chains to inspect the underlying scalar type for `static const` declarations.
@@ -2490,24 +2662,10 @@ def CParser {
 				}
 			}
 			let ptrTy = self.ParsePointers(baseTy)
-			// Check for function pointer parameter: `ret (*name)(p1, p2)` or `ret (CALLCONV *name)(p1, p2)`
+			// Check for function pointer parameter (including nested, multi-level, and array forms).
 			if self.IsFuncPtrParenStart() {
-				self.ConsumeFuncPtrParenStar()
-				self.SkipQualifiers()
-				var pName = ""
-				match self.Cur().kind {
-					.Ident => {
-						pName = self.Advance().text
-					}
-					_ => {}
-				}
-				_ = self.ExpectSym(")")
-				let fnRes = self.ParseParamList()
-				let fnParamTypes: List[^CType] = []
-				for fp in fnRes.params {
-					fnParamTypes.Push(fp.ty)
-				}
-				params.Push(CParam{ name: pName; ty: box CType.FuncPtr(ptrTy, fnParamTypes) })
+				let fp = self.ParseFuncPtrDeclarator(ptrTy, 0)
+				params.Push(CParam{ name: fp.name; ty: fp.ty })
 			} else {
 				var pName = ""
 				match self.Cur().kind {
@@ -2590,10 +2748,9 @@ def CParser {
 					fields.Push(CField{ name: fieldName; ty: innerBase })
 					continue
 				}
-				// Named inline anonymous struct/union declarators
+				// Named inline anonymous struct/union declarators: `struct { int a; } x, *y, arr[4];`
 				for !self.IsEof() && !self.IsSym(";") && !self.IsSym("}") {
 					let ptrTy = self.ParsePointers(innerBase)
-					let arrTy = self.ParseArraySuffixes(ptrTy)
 					var fName = ""
 					match self.Cur().kind {
 						.Ident => {
@@ -2601,6 +2758,7 @@ def CParser {
 						}
 						_ => {}
 					}
+					let arrTy = self.ParseArraySuffixes(ptrTy)
 					var isBitfield = false
 					if self.ExpectSym(":") {
 						_ = self.ParseAndEvalExpr(",", ";")
@@ -2630,24 +2788,9 @@ def CParser {
 			for !self.IsEof() && !self.IsSym(";") && !self.IsSym("}") {
 				let ptrTy = self.ParsePointers(baseTy)
 				if self.IsFuncPtrParenStart() {
-					self.ConsumeFuncPtrParenStar()
-					self.SkipQualifiers()
-					var fName = ""
-					match self.Cur().kind {
-						.Ident => {
-							fName = self.Advance().text
-						}
-						_ => {}
-					}
-					_ = self.ExpectSym(")")
-					let fnRes = self.ParseParamList()
-					self.SkipTrailingAttrs()
-					let fnParamTypes: List[^CType] = []
-					for fp in fnRes.params {
-						fnParamTypes.Push(fp.ty)
-					}
-					if fName.Len() > 0 {
-						fields.Push(CField{ name: fName; ty: box CType.FuncPtr(ptrTy, fnParamTypes) })
+					let fp = self.ParseFuncPtrDeclarator(ptrTy, 0)
+					if fp.name.Len() > 0 {
+						fields.Push(CField{ name: fp.name; ty: fp.ty })
 					}
 				} else {
 					var fName = ""
@@ -2824,29 +2967,13 @@ def CParser {
 		}
 		let ptrTy = self.ParsePointers(baseTy)
 
-		// Function pointer typedef: `typedef ret ([CallConv] *FnName)(p1, p2) [Attrs];`
+		// Function pointer typedef (including nested, multi-level, and array forms).
 		if self.IsFuncPtrParenStart() {
-			self.ConsumeFuncPtrParenStar()
-			self.SkipQualifiers()
-			var fnName = ""
-			match self.Cur().kind {
-				.Ident => {
-					fnName = self.Advance().text
-				}
-				_ => {}
-			}
-			_ = self.ExpectSym(")")
-			let fnRes = self.ParseParamList()
-			self.SkipTrailingAttrs()
+			let fp = self.ParseFuncPtrDeclarator(ptrTy, 0)
 			_ = self.ExpectSym(";")
-			let fnParamTypes: List[^CType] = []
-			for fp in fnRes.params {
-				fnParamTypes.Push(fp.ty)
-			}
-			if fnName.Len() > 0 {
-				let fpTy = box CType.FuncPtr(ptrTy, fnParamTypes)
-				self.ir.typedefs.Push(CTypedef{ name: fnName; target: fpTy })
-				self.typedefMap.Set(fnName, fpTy)
+			if fp.name.Len() > 0 {
+				self.ir.typedefs.Push(CTypedef{ name: fp.name; target: fp.ty })
+				self.typedefMap.Set(fp.name, fp.ty)
 			}
 			return
 		}
@@ -2977,6 +3104,27 @@ def CParser {
 			}
 			let retTy = self.ParsePointers(retBase)
 			self.SkipQualifiers()
+			// Function returning a function pointer: `void (*get_handler(int sig))(int);`
+			if self.IsFuncPtrParenStart() {
+				let fp = self.ParseFuncPtrDeclarator(retTy, 0)
+				if fp.isTopLevelFuncReturningPtr && fp.name.Len() > 0 {
+					if self.IsSym("{") {
+						self.SkipBalanced("{", "}")
+						continue
+					}
+					if self.ExpectSym(";") {
+						self.ir.funcs.Push(CFuncDecl{
+							name: fp.name
+							ret: fp.ty
+							params: fp.topLevelParams
+							isVariadic: fp.topLevelVariadic
+						})
+						continue
+					}
+				}
+				self.SkipToStatementEnd()
+				continue
+			}
 			var funcName = ""
 			match self.Cur().kind {
 				.Ident => {

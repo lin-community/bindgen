@@ -15,13 +15,40 @@ pub fun IsLinKeyword(s: String) -> Bool {
 
 /// Sanitizes an identifier so it is a valid Lin identifier (never empty, never starts with a digit, never a keyword).
 pub fun SanitizeIdent(name: String, fallback: String) -> String {
-	if name.Len() == 0 {
+	let n = name.Len()
+	if n == 0 {
 		return fallback
 	}
-	let sb = StringBuilder.New()
+	let bs = name.Bytes()
+	var clean = true
 	var i: I64 = 0
-	for i < name.Len() {
-		let b = name.ByteAt(i)
+	for i < n {
+		let b = bs[i]
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_'
+		if !ok {
+			clean = false
+			break
+		}
+		i += 1
+	}
+	if clean {
+		let first = bs[0]
+		if !(first >= b'0' && first <= b'9') && !IsLinKeyword(name) {
+			return name
+		}
+		var out = name
+		if first >= b'0' && first <= b'9' {
+			out = "n_" + out
+		}
+		if IsLinKeyword(out) {
+			out = out + "_"
+		}
+		return out
+	}
+	let sb = StringBuilder.WithCapacity(n)
+	i = 0
+	for i < n {
+		let b = bs[i]
 		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_'
 		if ok {
 			sb.AppendByte(b)
