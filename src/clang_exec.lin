@@ -1,0 +1,27 @@
+//! Subprocess driver for `clang -Xclang -ast-dump=json` on OS targets with `std.process`.
+
+@file:When(BuildTarget.HAS_PROCESS && BuildTarget.OS != .Wasi)
+
+import std.process
+
+/// Invokes `clang -Xclang -ast-dump=json -fsyntax-only` on `headerPath` and parses the resulting AST JSON.
+pub fun RunClangAstDump(headerPath: String, extraArgs: List[String]) -> HeaderIr ! BindgenError {
+	var cmd = process.Command.New("clang")
+	cmd.Arg("-Xclang")
+	cmd.Arg("-ast-dump=json")
+	cmd.Arg("-fsyntax-only")
+	for a in extraArgs {
+		cmd.Arg(a)
+	}
+	cmd.Arg(headerPath)
+	let out = match cmd.Output() {
+		.Ok(o) => o
+		.Err(e) => {
+			return .Err(BindgenError.New("clang", "failed to launch clang: " + e.message))
+		}
+	}
+	if !out.IsSuccess() {
+		return .Err(BindgenError.New("clang", "clang exited with status " + out.status.ToString() + ": " + out.stderr))
+	}
+	ParseClangAstJson(out.stdout)
+}

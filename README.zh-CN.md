@@ -14,7 +14,7 @@
 
 ```toml
 [dependencies]
-"lin-community/bindgen" = "0.1.5"
+"lin-community/bindgen" = "0.1.6"
 ```
 
 ## 特性
@@ -76,6 +76,10 @@ cfg.stripPrefixes = ["ZSTD_"]
 
 let code = try bindgen.GenerateFromHeader(headerSource, cfg)
 ```
+
+## 已知上游限制说明
+
+- **ARM64 macOS 16 字节 `@ReprC` 回调 Trampoline（[`linlang-dev/lin#152`](https://github.com/linlang-dev/lin/issues/152)）**：在 `aarch64-macos` 目标上，通过 `ffi.CFunc.Of(...)` 将 16 字节 `@ReprC` 结构体**按值传递**给 C 回调 trampoline 存在已知开放上游 ABI 解包缺陷。生成动态绑定（`--mode dynamic`）时，`bindgen` 会自动识别接受按值结构体回调参数的 C 函数，并在生成代码中标注 `WARNING(lin#152)` 提示。在上游 `#152` 修复前，建议回调签名优先使用指针参数（`*T`）或在 Apple Silicon 上做实测验证。
 
 ## 许可证
 

@@ -86,6 +86,60 @@ fun EmitPlatformCandidates(sb: StringBuilder, libName: String, extraLibs: List[S
 	sb.Append("\t}\n")
 }
 
+fun HasByValueRecordCallbackType(ty: CType, recordNames: Map[String, Bool], depth: I64) -> Bool {
+	if depth > 16 {
+		return false
+	}
+	match ty {
+		.FuncPtr(_, params) => {
+			for p in params {
+				match *p {
+					.Named(n) => {
+						if recordNames.Has(n) {
+							return true
+						}
+					}
+					_ => {
+						if HasByValueRecordCallbackType(*p, recordNames, depth + 1) {
+							return true
+						}
+					}
+				}
+			}
+			false
+		}
+		.Pointer(inner) => HasByValueRecordCallbackType(*inner, recordNames, depth + 1)
+		.Array(inner, _) => HasByValueRecordCallbackType(*inner, recordNames, depth + 1)
+		_ => false
+	}
+}
+
+fun CollectByValueCallbackFuncs(ir: HeaderIr, cfg: BindgenConfig) -> List[String] {
+	let recordNames: Map[String, Bool] = Map[String, Bool].WithCapacity(ir.records.Len())
+	for rec in ir.records {
+		if !rec.isOpaque && rec.name.Len() > 0 {
+			recordNames.Set(rec.name, true)
+		}
+	}
+	let warned: List[String] = []
+	for fn in ir.funcs {
+		if fn.name.Len() == 0 || !ShouldInclude(fn.name, cfg) || fn.isVariadic {
+			continue
+		}
+		var hasRiskyCb = false
+		for p in fn.params {
+			if HasByValueRecordCallbackType(*p.ty, recordNames, 0) {
+				hasRiskyCb = true
+				break
+			}
+		}
+		if hasRiskyCb {
+			warned.Push(fn.name)
+		}
+	}
+	warned
+}
+
 struct DynFuncEntry {
 	cName: String
 	fieldName: String
@@ -368,6 +422,26 @@ pub fun GenerateDynamic(ir: HeaderIr, cfg: BindgenConfig) -> String {
 			oi += 1
 		}
 		sb.Append("\n\n")
+	}
+
+	let cbWarnFuncs = CollectByValueCallbackFuncs(ir, cfg)
+	if cbWarnFuncs.Len() > 0 {
+		sb.Append("// WARNING(lin#152): functions accepting C callbacks with by-value @ReprC struct parameters (")
+		var wi: I64 = 0
+		for wf in cbWarnFuncs {
+			if wi > 0 {
+				sb.Append(", ")
+			}
+			sb.Append(wf)
+			wi += 1
+		}
+		sb.Append(")\n")
+		sb.Append("// may hit upstream aarch64-macos ffi.CFunc.Of 16-byte struct trampoline unpacking bug\n")
+		sb.Append("""
+			// (https://github.com/linlang-dev/lin/issues/152); prefer pointer parameters or verify on Apple Silicon.
+
+
+			""")
 	}
 
 	// Api struct

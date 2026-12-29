@@ -1,0 +1,10 @@
+//! Non-process target fallback for `RunClangAstDump` (e.g., `wasm32-wasi`).
+
+@file:When(!BuildTarget.HAS_PROCESS || BuildTarget.OS == .Wasi)
+
+/// Returns an explicit unsupported error on targets without subprocess spawning.
+pub fun RunClangAstDump(headerPath: String, extraArgs: List[String]) -> HeaderIr ! BindgenError {
+	_ = headerPath
+	_ = extraArgs
+	.Err(BindgenError.New("clang", "clang subprocess execution is unavailable on this target"))
+}

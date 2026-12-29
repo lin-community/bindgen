@@ -1,6 +1,6 @@
 [package]
 name = "bindgen"
-version = "0.1.5"
+version = "0.1.6"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin C header to std.ffi binding generator supporting static and dynamic FFI modes via built-in C parser or Clang AST JSON."

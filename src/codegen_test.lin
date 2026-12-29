@@ -590,8 +590,8 @@ fun TestCollidingRenamesVariadicLoaderMixedAndMissingInclude(t: ^testing.Test) {
 	t.Assert(mixOut.Contains(#"@Extern("mix_h_fn""#))
 	t.Assert(mixOut.Contains(#"@Extern("mix_json_fn""#))
 
-	// 5. CLI help/version matches package version 0.1.4.
-	t.Assert(CliHelpText().Contains("bindgen 0.1.4"))
+	// 5. CLI help/version matches package version 0.1.6.
+	t.Assert(CliHelpText().Contains("bindgen 0.1.6"))
 
 	if let .Some(linBin) = FindLinBinary() {
 		VerifyGeneratedLinFile(t, linBin, tmpDir + "/collide_static.lin", collideOut)
@@ -1208,4 +1208,78 @@ fun TestGeneratedBindingsUseCoreFfiAndStdFFIHelpers(t: ^testing.Test) {
 	t.Assert(dynOut.Contains("unsafe alloc.Free("))
 	t.Assert(!dynOut.Contains("ffi.Free("))
 	t.Assert(dynOut.Contains(".None => .None"))
+}
+
+@Test
+fun TestCallbackArm64Issue152WarningAndParserBounds(t: ^testing.Test) {
+	// 1. Dynamic binding with by-value struct callback emits upstream lin#152 warning and passes lin fmt/check.
+	let cbHeader = """
+		typedef struct Pair16 {
+			long long a;
+			long long b;
+		} Pair16;
+		void register_byval_cb(void (*cb)(Pair16 p));
+		"""
+	var dynCfg = BindgenConfig.Default()
+	dynCfg.mode = .Dynamic
+	dynCfg.libName = "cbdemo"
+	let cbOut = match GenerateFromHeader(cbHeader, dynCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(cbOut.Contains("WARNING(lin#152)"))
+	t.Assert(cbOut.Contains("register_byval_cb"))
+	if let .Some(linBin) = FindLinBinary() {
+		let tmpDir = t.TempDir()
+		_ = fs.EnsureDir(tmpDir)
+		VerifyGeneratedLinFile(t, linBin, tmpDir + "/cb_issue152_dynamic.lin", cbOut)
+	}
+
+	// 2. Pointer-only callback parameter does NOT emit a spurious lin#152 warning.
+	let ptrCbHeader = """
+		typedef struct Pair16 {
+			long long a;
+			long long b;
+		} Pair16;
+		void register_ptr_cb(void (*cb)(Pair16 *p));
+		"""
+	let ptrCbOut = match GenerateFromHeader(ptrCbHeader, dynCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!ptrCbOut.Contains("WARNING(lin#152)"))
+
+	// 3. Include recursion deeper than MAX_INCLUDE_DEPTH (32) returns structured limit error.
+	let incDir = t.TempDir()
+	_ = fs.EnsureDir(incDir)
+	var i: I64 = 0
+	for i <= 34 {
+		let content = if i < 34 {
+			"#include \"h_" + (i + 1).ToString() + ".h\"\n"
+		} else {
+			"int leaf_fn(void);\n"
+		}
+		_ = fs.WriteText(incDir + "/h_" + i.ToString() + ".h", content)
+		i += 1
+	}
+	match GenerateFromFile(incDir + "/h_0.h", BindgenConfig.Default()) {
+		.Ok(_) => t.Fail("expected include depth limit error")
+		.Err(e) => t.Equal(e.kind, "limit")
+	}
+
+	// 4. Unknown CLI flag & missing option values fail cleanly.
+	match ParseCliArgs(["--unknown-flag"]) {
+		.Ok(_) => t.Fail("expected unknown option error")
+		.Err(e) => t.Equal(e.kind, "cli")
+	}
+	match ParseCliArgs(["--mode", "invalid"]) {
+		.Ok(_) => t.Fail("expected invalid mode error")
+		.Err(e) => t.Equal(e.kind, "cli")
+	}
 }

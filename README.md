@@ -12,7 +12,7 @@ Pure-Lin C header to Lin FFI binding generator with both a reusable library API 
 
 ```toml
 [dependencies]
-"lin-community/bindgen" = "0.1.5"
+"lin-community/bindgen" = "0.1.6"
 ```
 
 ## Features
@@ -74,6 +74,10 @@ cfg.stripPrefixes = ["ZSTD_"]
 
 let code = try bindgen.GenerateFromHeader(headerSource, cfg)
 ```
+
+## Known Upstream Notes
+
+- **ARM64 macOS 16-Byte `@ReprC` Callback Trampoline ([`linlang-dev/lin#152`](https://github.com/linlang-dev/lin/issues/152))**: On `aarch64-macos`, passing a 16-byte `@ReprC` struct **by value** as a parameter to a `ffi.CFunc.Of(...)` callback trampoline is affected by an open upstream compiler ABI unpacking bug. When generating dynamic bindings (`--mode dynamic`), `bindgen` detects C functions taking callbacks with by-value `@ReprC` struct parameters and emits a `WARNING(lin#152)` annotation in the generated file. Prefer passing structs by pointer (`*T`) in callback signatures or verify ABI behavior on Apple Silicon until upstream `#152` is resolved.
 
 ## License
 

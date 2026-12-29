@@ -50,8 +50,14 @@ fun CheckIrSupported(ir: HeaderIr) -> Unit ! BindgenError {
 	.Ok(.())
 }
 
+const MAX_INCLUDE_DEPTH: I64 = 32
+const MAX_INPUT_BYTES: I64 = 33554432
+
 /// Parses C header text with the built-in parser and generates Lin FFI bindings.
 pub fun GenerateFromHeader(headerSrc: String, cfg: BindgenConfig) -> String ! BindgenError {
+	if headerSrc.Len() > MAX_INPUT_BYTES {
+		return .Err(BindgenError.New("limit", "input C header exceeds maximum size of 32 MiB"))
+	}
 	let ir = try ParseCHeader(headerSrc)
 	try CheckIrSupported(ir)
 	.Ok(GenerateFromIr(ir, cfg))
@@ -59,6 +65,9 @@ pub fun GenerateFromHeader(headerSrc: String, cfg: BindgenConfig) -> String ! Bi
 
 /// Parses Clang AST JSON text (`clang -Xclang -ast-dump=json`) and generates Lin FFI bindings.
 pub fun GenerateFromClangJson(jsonSrc: String, cfg: BindgenConfig) -> String ! BindgenError {
+	if jsonSrc.Len() > MAX_INPUT_BYTES {
+		return .Err(BindgenError.New("limit", "input Clang AST JSON exceeds maximum size of 32 MiB"))
+	}
 	let ir = try ParseClangAstJson(jsonSrc)
 	try CheckIrSupported(ir)
 	.Ok(GenerateFromIr(ir, cfg))
@@ -153,6 +162,10 @@ fun ParseLocalIncludePath(trimmedLine: String) -> ?String {
 	}
 	var i: I64 = 1
 	for i < body.Len() && body.ByteAt(i) != b'"' {
+		let b = body.ByteAt(i)
+		if b == 0u8 || b == b'\r' || b == b'\n' {
+			return .None
+		}
 		i += 1
 	}
 	if i >= body.Len() || i <= 1 {
@@ -168,8 +181,8 @@ fun ReadHeaderWithIncludes(
 	visited: Map[String, Bool],
 	depth: I64,
 ) -> String ! BindgenError {
-	if depth > 32 {
-		return .Ok("")
+	if depth > MAX_INCLUDE_DEPTH {
+		return .Err(BindgenError.New("limit", "header include depth exceeds maximum of 32"))
 	}
 	let key = NormalizePathKey(filePath)
 	if visited.Has(key) {
@@ -182,6 +195,9 @@ fun ReadHeaderWithIncludes(
 		.Err(e) => {
 			return .Err(BindgenError.New("io", "failed to read input header '" + filePath + "': " + e.message))
 		}
+	}
+	if headerText.Len() > MAX_INPUT_BYTES {
+		return .Err(BindgenError.New("limit", "header '" + filePath + "' exceeds maximum size of 32 MiB"))
 	}
 
 	let curDir = DirNameOfPath(filePath)
@@ -304,7 +320,7 @@ pub struct CliOptions {
 
 /// Returns the formatted CLI help text for `bindgen`.
 pub fun CliHelpText() -> String {
-	"bindgen 0.1.4 - Pure-Lin C header to Lin FFI binding generator\n\n" + "Usage:\n" +
+	"bindgen 0.1.6 - Pure-Lin C header to Lin FFI binding generator\n\n" + "Usage:\n" +
 		"  bindgen --input <header.h|ast.json> [options]\n\n" + "Options:\n" +
 		#"  -i, --input <path>          Input C header (.h) or Clang AST JSON (.json) file (repeatable; local #include "..." expanded)\#n"# +
 		"  -o, --output <path>         Output .lin file path (defaults to stdout)\n" +
@@ -475,7 +491,7 @@ pub fun RunCli(argv: List[String]) -> I64 {
 		return 0
 	}
 	if opts.showVersion {
-		os.WriteStdout("bindgen 0.1.4\n")
+		os.WriteStdout("bindgen 0.1.6\n")
 		return 0
 	}
 	if opts.inputPaths.Len() == 0 {
