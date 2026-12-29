@@ -266,7 +266,7 @@ pub fun EmitSharedDecls(
 						enumTy = "I64"
 					}
 				}
-				sb.Append("pub type ")
+				sb.Append("pub alias ")
 				sb.Append(linName)
 				sb.Append(" = ")
 				sb.Append(enumTy)
@@ -311,7 +311,7 @@ pub fun EmitSharedDecls(
 		emittedNames.Set(linName, true)
 
 		if rec.isOpaque || rec.fields.Len() == 0 {
-			sb.Append("pub type ")
+			sb.Append("pub alias ")
 			sb.Append(linName)
 			sb.Append(" = ffi.CVoid\n\n")
 			continue
@@ -355,12 +355,12 @@ pub fun EmitSharedDecls(
 			continue
 		}
 		let targetStr = MapCType(*td.target, false, knownTypes)
-		// Avoid self-alias cycle (`pub type Foo = Foo`)
+		// Avoid self-alias cycle (`pub alias Foo = Foo`)
 		if targetStr == linName {
 			continue
 		}
 		emittedNames.Set(linName, true)
-		sb.Append("pub type ")
+		sb.Append("pub alias ")
 		sb.Append(linName)
 		sb.Append(" = ")
 		sb.Append(targetStr)

@@ -568,7 +568,7 @@ fun TestHugeEnumAndMacroOverflowErrors(t: ^testing.Test) {
 			return
 		}
 	}
-	t.Assert(out.Contains("pub type E = U64"))
+	t.Assert(out.Contains("pub alias E = U64"))
 	t.Assert(out.Contains("pub const A: I32 = 1"))
 	t.Assert(out.Contains("pub const BIG: U64 = 0xFFFFFFFFFFFFFFFF"))
 	t.Assert(out.Contains("pub const HEX: U64 = 0xFFFFFFFFFFFFFFFF"))

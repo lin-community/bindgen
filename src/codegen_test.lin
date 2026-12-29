@@ -461,7 +461,7 @@ fun TestMultiHeaderIncludesAndZeroFuncFmt(t: ^testing.Test) {
 			return
 		}
 	}
-	t.Assert(outUmbrella.Contains("pub type MyUint = U32"))
+	t.Assert(outUmbrella.Contains("pub alias MyUint = U32"))
 	t.Assert(outUmbrella.Contains("pub fun fn_a(self, x: MyUint)"))
 	t.Assert(outUmbrella.Contains("pub fun fn_b(self) -> MyUint"))
 
@@ -629,7 +629,7 @@ fun TestAnonymousUnionAndBitfieldCodegen(t: ^testing.Test) {
 	t.Assert(out.Contains("@Union"))
 	t.Assert(out.Contains("pub tag: I32"))
 	t.Assert(out.Contains("pub tail: I32"))
-	t.Assert(out.Contains("pub type PackedBits = ffi.CVoid"))
+	t.Assert(out.Contains("pub alias PackedBits = ffi.CVoid"))
 
 	// Filtering out the parent must not drop the synthetic anonymous union referenced by it.
 	var filteredCfg = BindgenConfig.Default()
