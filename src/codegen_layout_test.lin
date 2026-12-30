@@ -94,8 +94,8 @@ fun TestCollidingRenamesVariadicLoaderMixedAndMissingInclude(t: ^testing.Test) {
 	t.Assert(mixOut.Contains(#"@Extern("mix_h_fn""#))
 	t.Assert(mixOut.Contains(#"@Extern("mix_json_fn""#))
 
-	// 5. CLI help/version matches package version 0.1.6.
-	t.Assert(CliHelpText().Contains("bindgen 0.1.6"))
+	// 5. CLI help/version matches package version 0.1.7.
+	t.Assert(CliHelpText().Contains("bindgen 0.1.7"))
 
 	if let .Some(linBin) = FindLinBinary() {
 		VerifyGeneratedLinFile(t, linBin, tmpDir + "/collide_static.lin", collideOut)

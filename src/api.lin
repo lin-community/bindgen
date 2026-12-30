@@ -320,7 +320,7 @@ pub struct CliOptions {
 
 /// Returns the formatted CLI help text for `bindgen`.
 pub fun CliHelpText() -> String {
-	"bindgen 0.1.6 - Pure-Lin C header to Lin FFI binding generator\n\n" + "Usage:\n" +
+	"bindgen 0.1.7 - Pure-Lin C header to Lin FFI binding generator\n\n" + "Usage:\n" +
 		"  bindgen --input <header.h|ast.json> [options]\n\n" + "Options:\n" +
 		#"  -i, --input <path>          Input C header (.h) or Clang AST JSON (.json) file (repeatable; local #include "..." expanded)\#n"# +
 		"  -o, --output <path>         Output .lin file path (defaults to stdout)\n" +
@@ -491,7 +491,7 @@ pub fun RunCli(argv: List[String]) -> I64 {
 		return 0
 	}
 	if opts.showVersion {
-		os.WriteStdout("bindgen 0.1.6\n")
+		os.WriteStdout("bindgen 0.1.7\n")
 		return 0
 	}
 	if opts.inputPaths.Len() == 0 {
