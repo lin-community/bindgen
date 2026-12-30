@@ -1,0 +1,196 @@
+//! Dynamic FFI loader primitive template emission (`dlopen`/`LoadLibraryA`/`dlsym`).
+
+import std.strings
+
+fun EmitDynLoaderPrimitives(sb: StringBuilder) {
+	// Platform dynamic library primitives
+	sb.Append("@When(BuildTarget.OS == .Windows)\n")
+	sb.Append(#"@Extern("LoadLibraryA", lib: "kernel32")\#n"#)
+	sb.Append("fun win_load_library(name: *U8) -> ?*ffi.CVoid\n\n")
+
+	sb.Append("@When(BuildTarget.OS == .Windows)\n")
+	sb.Append(#"@Extern("GetProcAddress", lib: "kernel32")\#n"#)
+	sb.Append("fun win_get_proc_address(handle: *ffi.CVoid, name: *U8) -> ?*ffi.CVoid\n\n")
+
+	sb.Append("@When(BuildTarget.OS == .Windows)\n")
+	sb.Append(#"@Extern("FreeLibrary", lib: "kernel32")\#n"#)
+	sb.Append("fun win_free_library(handle: *ffi.CVoid) -> I32\n\n")
+
+	sb.Append("@When(BuildTarget.IS_UNIX)\n")
+	sb.Append(#"@Extern("dlopen", lib: "dl")\#n"#)
+	sb.Append("fun unix_dlopen(name: *U8, flags: I32) -> ?*ffi.CVoid\n\n")
+
+	sb.Append("@When(BuildTarget.IS_UNIX)\n")
+	sb.Append(#"@Extern("dlsym", lib: "dl")\#n"#)
+	sb.Append("fun unix_dlsym(handle: *ffi.CVoid, name: *U8) -> ?*ffi.CVoid\n\n")
+
+	sb.Append("@When(BuildTarget.IS_UNIX)\n")
+	sb.Append(#"@Extern("dlclose", lib: "dl")\#n"#)
+	sb.Append("fun unix_dlclose(handle: *ffi.CVoid) -> I32\n\n")
+
+	sb.Append("@When(BuildTarget.OS == .Windows)\n")
+	sb.Append("fun DynOpen(path: String) -> ?*ffi.CVoid {\n")
+	sb.Append("\tmatch sffi.ToCString(path) {\n")
+	sb.Append("\t\t.Some(cpath) => {\n")
+	sb.Append("\t\t\tdefer {\n")
+	sb.Append("\t\t\t\tunsafe alloc.Free(cpath)\n")
+	sb.Append("\t\t\t}\n")
+	sb.Append("\t\t\tunsafe win_load_library(cpath)\n")
+	sb.Append("\t\t}\n")
+	sb.Append("\t\t.None => .None\n")
+	sb.Append("\t}\n")
+	sb.Append("}\n\n")
+
+	sb.Append("@When(BuildTarget.IS_UNIX)\n")
+	sb.Append("fun DynOpen(path: String) -> ?*ffi.CVoid {\n")
+	sb.Append("\tmatch sffi.ToCString(path) {\n")
+	sb.Append("\t\t.Some(cpath) => {\n")
+	sb.Append("\t\t\tdefer {\n")
+	sb.Append("\t\t\t\tunsafe alloc.Free(cpath)\n")
+	sb.Append("\t\t\t}\n")
+	sb.Append("\t\t\tunsafe unix_dlopen(cpath, 1)\n")
+	sb.Append("\t\t}\n")
+	sb.Append("\t\t.None => .None\n")
+	sb.Append("\t}\n")
+	sb.Append("}\n\n")
+
+	sb.Append("@When(BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX)\n")
+	sb.Append("fun DynOpen(path: String) -> ?*ffi.CVoid {\n")
+	sb.Append("\t_ = path\n")
+	sb.Append("\t.None\n")
+	sb.Append("}\n\n")
+
+	sb.Append("@When(BuildTarget.OS == .Windows)\n")
+	sb.Append("fun DynSym(handle: *ffi.CVoid, name: String) -> ?*ffi.CVoid {\n")
+	sb.Append("\tmatch sffi.ToCString(name) {\n")
+	sb.Append("\t\t.Some(cname) => {\n")
+	sb.Append("\t\t\tdefer {\n")
+	sb.Append("\t\t\t\tunsafe alloc.Free(cname)\n")
+	sb.Append("\t\t\t}\n")
+	sb.Append("\t\t\tunsafe win_get_proc_address(handle, cname)\n")
+	sb.Append("\t\t}\n")
+	sb.Append("\t\t.None => .None\n")
+	sb.Append("\t}\n")
+	sb.Append("}\n\n")
+
+	sb.Append("@When(BuildTarget.IS_UNIX)\n")
+	sb.Append("fun DynSym(handle: *ffi.CVoid, name: String) -> ?*ffi.CVoid {\n")
+	sb.Append("\tmatch sffi.ToCString(name) {\n")
+	sb.Append("\t\t.Some(cname) => {\n")
+	sb.Append("\t\t\tdefer {\n")
+	sb.Append("\t\t\t\tunsafe alloc.Free(cname)\n")
+	sb.Append("\t\t\t}\n")
+	sb.Append("\t\t\tunsafe unix_dlsym(handle, cname)\n")
+	sb.Append("\t\t}\n")
+	sb.Append("\t\t.None => .None\n")
+	sb.Append("\t}\n")
+	sb.Append("}\n\n")
+
+	sb.Append("@When(BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX)\n")
+	sb.Append("fun DynSym(handle: *ffi.CVoid, name: String) -> ?*ffi.CVoid {\n")
+	sb.Append("\t_ = handle\n")
+	sb.Append("\t_ = name\n")
+	sb.Append("\t.None\n")
+	sb.Append("}\n\n")
+
+	sb.Append("@When(BuildTarget.OS == .Windows)\n")
+	sb.Append("fun DynClose(handle: *ffi.CVoid) {\n")
+	sb.Append("\t_ = unsafe win_free_library(handle)\n")
+	sb.Append("}\n\n")
+
+	sb.Append("@When(BuildTarget.IS_UNIX)\n")
+	sb.Append("fun DynClose(handle: *ffi.CVoid) {\n")
+	sb.Append("\t_ = unsafe unix_dlclose(handle)\n")
+	sb.Append("}\n\n")
+
+	sb.Append("@When(BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX)\n")
+	sb.Append("fun DynClose(handle: *ffi.CVoid) {\n")
+	sb.Append("\t_ = handle\n")
+	sb.Append("}\n\n")
+
+	sb.Append("@When(BuildTarget.OS == .Windows)\n")
+	sb.Append("fun HostOsName() -> String {\n")
+	sb.Append("\t\"windows\"\n")
+	sb.Append("}\n\n")
+
+	sb.Append("@When(BuildTarget.OS == .MacOS)\n")
+	sb.Append("fun HostOsName() -> String {\n")
+	sb.Append("\t\"macos\"\n")
+	sb.Append("}\n\n")
+
+	sb.Append("@When(BuildTarget.OS != .Windows && BuildTarget.OS != .MacOS)\n")
+	sb.Append("fun HostOsName() -> String {\n")
+	sb.Append("\t\"linux\"\n")
+	sb.Append("}\n\n")
+}
+
+/// Returns `true` if an extra `--libs` candidate belongs to `osName` based on shared library extension.
+fun ExtraLibMatchesOs(cand: String, osName: String) -> Bool {
+	let isDll = cand.EndsWith(".dll") || cand.Contains(".dll.")
+	let isDylib = cand.EndsWith(".dylib") || cand.Contains(".dylib.")
+	let isSo = cand.EndsWith(".so") || cand.Contains(".so.")
+	if isDll {
+		return osName == "windows"
+	}
+	if isDylib {
+		return osName == "macos"
+	}
+	if isSo {
+		return osName == "linux"
+	}
+	true
+}
+
+/// Emits platform-specific default candidate shared library names for `libName`.
+fun EmitPlatformCandidates(sb: StringBuilder, libName: String, extraLibs: List[String]) {
+	let base = if libName.Len() > 0 { libName } else { "native" }
+	sb.Append("\tif osName == \"windows\" {\n")
+	for extra in extraLibs {
+		if extra.Len() > 0 && ExtraLibMatchesOs(extra, "windows") {
+			sb.Append("\t\tAppendUnique(list, \"")
+			sb.Append(EscapeLinString(extra))
+			sb.Append("\")\n")
+		}
+	}
+	sb.Append("\t\tAppendUnique(list, \"")
+	sb.Append(EscapeLinString(base))
+	sb.Append(".dll\")\n")
+	sb.Append("\t\tAppendUnique(list, \"lib")
+	sb.Append(EscapeLinString(base))
+	sb.Append(".dll\")\n")
+	sb.Append("\t} else if osName == \"macos\" || osName == \"darwin\" {\n")
+	for extra in extraLibs {
+		if extra.Len() > 0 && ExtraLibMatchesOs(extra, "macos") {
+			sb.Append("\t\tAppendUnique(list, \"")
+			sb.Append(EscapeLinString(extra))
+			sb.Append("\")\n")
+		}
+	}
+	sb.Append("\t\tAppendUnique(list, \"lib")
+	sb.Append(EscapeLinString(base))
+	sb.Append(".dylib\")\n")
+	sb.Append("\t\tAppendUnique(list, \"/opt/homebrew/lib/lib")
+	sb.Append(EscapeLinString(base))
+	sb.Append(".dylib\")\n")
+	sb.Append("\t\tAppendUnique(list, \"/usr/local/lib/lib")
+	sb.Append(EscapeLinString(base))
+	sb.Append(".dylib\")\n")
+	sb.Append("\t} else {\n")
+	for extra in extraLibs {
+		if extra.Len() > 0 && ExtraLibMatchesOs(extra, "linux") {
+			sb.Append("\t\tAppendUnique(list, \"")
+			sb.Append(EscapeLinString(extra))
+			sb.Append("\")\n")
+		}
+	}
+	sb.Append("\t\tAppendUnique(list, \"lib")
+	sb.Append(EscapeLinString(base))
+	sb.Append(".so\")\n")
+	sb.Append("\t\tAppendUnique(list, \"/usr/lib/lib")
+	sb.Append(EscapeLinString(base))
+	sb.Append(".so\")\n")
+	sb.Append("\t\tAppendUnique(list, \"/usr/local/lib/lib")
+	sb.Append(EscapeLinString(base))
+	sb.Append(".so\")\n")
+	sb.Append("\t}\n")
+}

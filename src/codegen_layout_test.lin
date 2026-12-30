@@ -1,0 +1,455 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.process
+import std.testing
+
+@Test
+fun TestCollidingRenamesVariadicLoaderMixedAndMissingInclude(t: ^testing.Test) {
+	let tmpDir = t.TempDir()
+	_ = fs.EnsureDir(tmpDir)
+
+	// 1. Colliding renamed types/functions/constants are disambiguated, not silently skipped.
+	let collideHdr = """
+		#define A_FOO 1
+		#define FOO 2
+		struct foo_bar { int x; };
+		struct FooBar { float y; };
+		int foo_bar(void);
+		int FooBar(void);
+		"""
+	var cfg = BindgenConfig.Default()
+	cfg.mode = .Static
+	cfg.stripPrefixes = ["A_"]
+	let collideOut = match GenerateFromHeader(collideHdr, cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(collideOut.Contains("pub struct FooBar {"))
+	t.Assert(collideOut.Contains("pub struct FooBar_2 {"))
+	t.Assert(collideOut.Contains("pub const FOO: I32 = 1"))
+	t.Assert(collideOut.Contains("pub const FOO_2: I32 = 2"))
+	t.Assert(collideOut.Contains(#"@Extern("foo_bar""#))
+	t.Assert(collideOut.Contains(#"@Extern("FooBar""#))
+
+	var dynCollideCfg = BindgenConfig.Default()
+	dynCollideCfg.mode = .Dynamic
+	dynCollideCfg.libName = "demo"
+	dynCollideCfg.stripPrefixes = ["A_"]
+	let dynCollideOut = match GenerateFromHeader(collideHdr, dynCollideCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(dynCollideOut.Contains("pub struct FooBar {"))
+	t.Assert(dynCollideOut.Contains("pub struct FooBar_2 {"))
+	t.Assert(dynCollideOut.Contains("pub const FOO: I32 = 1"))
+	t.Assert(dynCollideOut.Contains("pub const FOO_2: I32 = 2"))
+	t.Assert(dynCollideOut.Contains("pub fun FooBar(self)"))
+	t.Assert(dynCollideOut.Contains("pub fun FooBar_2(self)"))
+
+	// 2. Dynamic mode documents variadic omissions and retires replaced library handles.
+	let variadicHdr = "int normal_fn(int x);\nint variadic_fn(const char *fmt, ...);"
+	var dynCfg = BindgenConfig.Default()
+	dynCfg.mode = .Dynamic
+	dynCfg.libName = "demo"
+	let dynOut = match GenerateFromHeader(variadicHdr, dynCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(dynOut.Contains("pub fun NormalFn(self, x: I32)"))
+	t.Assert(dynOut.Contains("variadic C functions omitted"))
+	t.Assert(dynOut.Contains("variadic_fn"))
+	t.Assert(dynOut.Contains("RetireHandle(old.handle)"))
+	t.Assert(!dynOut.Contains("DynClose(old.handle)"))
+
+	// 3. Missing local include must be a hard error, not silently dropped.
+	_ = fs.WriteText(tmpDir + "/missing_inc.h", #"#include "definitely_missing_xyz_header.h"\#nint f(void);\#n"#)
+	match GenerateFromFile(tmpDir + "/missing_inc.h", cfg) {
+		.Ok(_) => t.Error("expected missing local include error")
+		.Err(e) => t.Assert(e.message.Contains("not found"))
+	}
+
+	// 4. Mixed .h + .json inputs are both parsed and merged.
+	let mixH = tmpDir + "/mix.h"
+	let mixJ = tmpDir + "/mix.json"
+	_ = fs.WriteText(mixH, "int mix_h_fn(int x);\n")
+	let mixJson = #"{"kind":"TranslationUnitDecl","inner":[{"kind":"FunctionDecl","name":"mix_json_fn","type":{"qualType":"void (void)"}}]}"#
+	_ = fs.WriteText(mixJ, mixJson)
+	let mixOut = match GenerateFromFiles([mixH, mixJ], cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(mixOut.Contains(#"@Extern("mix_h_fn""#))
+	t.Assert(mixOut.Contains(#"@Extern("mix_json_fn""#))
+
+	// 5. CLI help/version matches package version 0.1.6.
+	t.Assert(CliHelpText().Contains("bindgen 0.1.6"))
+
+	if let .Some(linBin) = FindLinBinary() {
+		VerifyGeneratedLinFile(t, linBin, tmpDir + "/collide_static.lin", collideOut)
+		VerifyGeneratedLinFile(t, linBin, tmpDir + "/collide_dynamic.lin", dynCollideOut)
+		VerifyGeneratedLinFile(t, linBin, tmpDir + "/variadic_dynamic.lin", dynOut)
+	}
+}
+
+@Test
+fun TestAnonymousUnionAndBitfieldCodegen(t: ^testing.Test) {
+	let hdr = """
+		typedef struct VecHolder {
+			int tag;
+			union {
+				int i;
+				float f;
+				double d;
+			};
+			int tail;
+		} VecHolder;
+		typedef struct PackedBits {
+			unsigned a : 3;
+			unsigned b : 5;
+		} PackedBits;
+		"""
+	var cfg = BindgenConfig.Default()
+	cfg.mode = .Static
+	let out = match GenerateFromHeader(hdr, cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(out.Contains("@Union"))
+	t.Assert(out.Contains("pub tag: I32"))
+	t.Assert(out.Contains("pub tail: I32"))
+	t.Assert(out.Contains("pub alias PackedBits = ffi.CVoid"))
+
+	// Filtering out the parent must not drop the synthetic anonymous union referenced by it.
+	var filteredCfg = BindgenConfig.Default()
+	filteredCfg.mode = .Static
+	filteredCfg.allowPrefixes = ["VecHolder"]
+	let filteredOut = match GenerateFromHeader(hdr, filteredCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(filteredOut.Contains("@Union"))
+	t.Assert(!filteredOut.Contains("PackedBits"))
+
+	if let .Some(linBin) = FindLinBinary() {
+		let tmpDir = t.TempDir()
+		_ = fs.EnsureDir(tmpDir)
+		VerifyGeneratedLinFile(t, linBin, tmpDir + "/anon_union_static.lin", out)
+	}
+}
+
+// Representative loader state machine mirroring the generated dynamic loader template.
+struct LoaderProbeApi {
+	handle: I64
+	path: String
+}
+
+unsafe var gLoaderProbeApi: ?^LoaderProbeApi = .None
+unsafe var gLoaderProbeRetired: List[I64] = []
+let gLoaderProbeLock: Channel[Bool] = Channel[Bool].New(1)
+let gLoaderProbeRelease: Channel[Bool] = Channel[Bool].New(1)
+
+fun LoaderProbeAcquire() {
+	for true {
+		match gLoaderProbeLock.TrySend(true) {
+			.Ok => {
+				return
+			}
+			.Full => {
+				_ = <-gLoaderProbeRelease
+			}
+			.Closed => {
+				panic "loader probe lock closed"
+			}
+		}
+	}
+}
+
+fun LoaderProbeUnlock() {
+	_ = <-gLoaderProbeLock
+	_ = gLoaderProbeRelease.TrySend(true)
+}
+
+fun LoaderProbeReset() {
+	LoaderProbeAcquire()
+	let fresh: List[I64] = []
+	unsafe {
+		gLoaderProbeApi = .None
+		gLoaderProbeRetired = fresh
+	}
+	LoaderProbeUnlock()
+}
+
+fun LoaderProbeOpen(path: String) -> ?^LoaderProbeApi {
+	if path == "" || path.Contains("missing") || path.Contains("nonexistent") {
+		return .None
+	}
+	.Some(box LoaderProbeApi{ handle: path.Len() as I64 + 1; path: path })
+}
+
+fun LoaderProbeCandidateLibraryPaths(overridePath: String) -> List[String] {
+	let list: List[String] = []
+	if overridePath != "" {
+		list.Push(overridePath)
+		return list
+	}
+	list.Push("libloaderprobe_default.so")
+	list
+}
+
+fun LoaderProbeLoadApiLocked(overridePath: String) -> ^LoaderProbeApi ! String {
+	if overridePath == "" {
+		if let .Some(cached) = unsafe { gLoaderProbeApi } {
+			return .Ok(cached)
+		}
+	}
+	let candidates = LoaderProbeCandidateLibraryPaths(overridePath)
+	var tried = ""
+	var i: I64 = 0
+	for i < candidates.Len() {
+		let cand = candidates[i]
+		if tried != "" {
+			tried = tried + ", "
+		}
+		tried = tried + cand
+		if let .Some(api) = LoaderProbeOpen(cand) {
+			if overridePath == "" {
+				unsafe {
+					gLoaderProbeApi = .Some(api)
+				}
+			}
+			return .Ok(api)
+		}
+		i += 1
+	}
+	.Err("unable to load shared library (tried: " + tried + ")")
+}
+
+fun LoaderProbeLoadApi(overridePath: String) -> ^LoaderProbeApi ! String {
+	LoaderProbeAcquire()
+	defer {
+		LoaderProbeUnlock()
+	}
+	LoaderProbeLoadApiLocked(overridePath)
+}
+
+fun LoaderProbeLoadLibraryFrom(path: String) -> Unit ! String {
+	LoaderProbeAcquire()
+	defer {
+		LoaderProbeUnlock()
+	}
+	if path == "" {
+		_ = try LoaderProbeLoadApiLocked("")
+		return .Ok(.())
+	}
+	let api = try LoaderProbeLoadApiLocked(path)
+	let prev = unsafe { gLoaderProbeApi }
+	unsafe {
+		gLoaderProbeApi = .Some(api)
+	}
+	if let .Some(old) = prev {
+		unsafe {
+			gLoaderProbeRetired.Push(old.handle)
+		}
+	}
+	.Ok(.())
+}
+
+fun LoaderProbeIsAvailable() -> Bool {
+	LoaderProbeAcquire()
+	defer {
+		LoaderProbeUnlock()
+	}
+	match LoaderProbeLoadApiLocked("") {
+		.Ok(_) => true
+		.Err(_) => false
+	}
+}
+
+fun LoaderProbeLoadedPath() -> String {
+	LoaderProbeAcquire()
+	defer {
+		LoaderProbeUnlock()
+	}
+	match unsafe { gLoaderProbeApi } {
+		.Some(api) => api.path
+		.None => ""
+	}
+}
+
+@Test
+fun TestDynamicLoaderTemplateSafetyAndProbeSemantics(t: ^testing.Test) {
+	var cfg = BindgenConfig.Default()
+	cfg.mode = .Dynamic
+	cfg.libName = "demo"
+	let out = match GenerateFromHeader("int demo_fn(int x);\n", cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Retirement pattern: replaced handles are retained until process exit, never immediately closed.
+	t.Assert(out.Contains("RetireHandle(old.handle)"))
+	t.Assert(!out.Contains("DynClose(old.handle)"))
+	t.Assert(out.Contains("gRetiredHandles.Push(handle)"))
+	// Channel semaphore serializes all public loader state access.
+	t.Assert(out.Contains("let gLoadLock: Channel[Bool] = Channel[Bool].New(1)"))
+	t.Assert(out.Contains("let gLoadReleaseSignal: Channel[Bool] = Channel[Bool].New(1)"))
+	t.Assert(out.Contains("pub fun LoadApi(overridePath: String) -> ^Api ! LoadError {\n\tAcquireLoadLock()"))
+	t.Assert(out.Contains("pub fun LoadLibraryFrom(path: String) -> Unit ! LoadError {\n\tAcquireLoadLock()"))
+	t.Assert(out.Contains("pub fun IsAvailable() -> Bool {\n\tAcquireLoadLock()"))
+	t.Assert(out.Contains("pub fun LoadedLibraryPath() -> String {\n\tAcquireLoadLock()"))
+	// Explicit override paths are exact candidates; only empty overrides search env/defaults.
+	t.Assert(out.Contains("/// A non-empty `overridePath` is exact and never falls back to `envPath` or defaults."))
+	t.Assert(out.Contains("""
+		pub fun ResolveLibraryCandidates(overridePath: String, envPath: String, osName: String) -> List[String] {
+			let list: List[String] = []
+			if overridePath != "" {
+		"""))
+	t.Assert(out.Contains("""
+		pub fun CandidateLibraryPaths(overridePath: String) -> List[String] {
+			if overridePath != "" {
+		"""))
+	t.Assert(out.Contains("""
+		let candidates = if overridePath != "" {
+				let exact: List[String] = []
+				exact.Push(overridePath)
+				exact
+			} else {
+				CandidateLibraryPaths("")
+			}
+		"""))
+	let switchIdx = out.IndexOf("gDefaultApi = .Some(api)") ?? -1
+	let retireIdx = out.IndexOf("RetireHandle(old.handle)") ?? -1
+	t.Assert(switchIdx >= 0 && retireIdx > switchIdx)
+
+	// Candidate resolution: explicit path is exact; empty path keeps default search list.
+	let exactCandidates = LoaderProbeCandidateLibraryPaths("/missing/exact_only.so")
+	t.Equal(exactCandidates.Len(), 1)
+	t.Equal(exactCandidates[0], "/missing/exact_only.so")
+	let defaultCandidates = LoaderProbeCandidateLibraryPaths("")
+	t.Assert(defaultCandidates.Len() >= 1)
+	t.Equal(defaultCandidates[0], "libloaderprobe_default.so")
+
+	// Failed load before any load keeps the empty state and attempts only the explicit path.
+	LoaderProbeReset()
+	match LoaderProbeLoadLibraryFrom("/missing/libfirst.so") {
+		.Ok(_) => t.Error("expected failed load before any successful load")
+		.Err(e) => {
+			t.Assert(e.Contains("tried: /missing/libfirst.so"))
+			t.Assert(!e.Contains("libloaderprobe_default.so"))
+		}
+	}
+	t.Equal(LoaderProbeLoadedPath(), "")
+	t.Assert(LoaderProbeIsAvailable())
+
+	// Successful default load then failed explicit replacement preserves the prior API and path.
+	let first = match LoaderProbeLoadApi("") {
+		.Ok(api) => api
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(LoaderProbeLoadedPath(), "libloaderprobe_default.so")
+	t.Equal(unsafe { gLoaderProbeRetired.Len() }, 0)
+	match LoaderProbeLoadLibraryFrom("/missing/libbad.so") {
+		.Ok(_) => t.Error("expected missing path load to fail")
+		.Err(_) => {}
+	}
+	t.Equal(LoaderProbeLoadedPath(), "libloaderprobe_default.so")
+	match LoaderProbeLoadApi("") {
+		.Ok(again) => {
+			t.Equal(again.handle, first.handle)
+			t.Equal(again.path, first.path)
+		}
+		.Err(e) => t.Fail("cached API lost after failed load: " + e)
+	}
+	t.Assert(LoaderProbeIsAvailable())
+	t.Equal(unsafe { gLoaderProbeRetired.Len() }, 0)
+
+	// Successful replacement switches state atomically and retires the previous handle.
+	match LoaderProbeLoadLibraryFrom("/valid/libother.so") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("expected valid explicit load to succeed: " + e)
+			return
+		}
+	}
+	t.Equal(LoaderProbeLoadedPath(), "/valid/libother.so")
+	t.Equal(unsafe { gLoaderProbeRetired.Len() }, 1)
+	t.Equal(unsafe { gLoaderProbeRetired[0] }, first.handle)
+	match LoaderProbeLoadApi("") {
+		.Ok(switched) => t.Equal(switched.path, "/valid/libother.so")
+		.Err(e) => t.Fail("default API missing after switch: " + e)
+	}
+}
+
+fun LoaderProbeWorker(id: I64, iters: I64) -> I64 {
+	var ok: I64 = 1
+	var i: I64 = 0
+	for i < iters {
+		let lane = id % 4
+		if lane == 0 {
+			match LoaderProbeLoadLibraryFrom("/missing/libconcurrent.so") {
+				.Ok(_) => {
+					ok = 0
+				}
+				.Err(_) => {}
+			}
+		} else if lane == 1 {
+			match LoaderProbeLoadApi("") {
+				.Ok(api) => {
+					if api.path == "" {
+						ok = 0
+					}
+				}
+				.Err(_) => {
+					ok = 0
+				}
+			}
+		} else if lane == 2 {
+			if LoaderProbeIsAvailable() {
+				let p = LoaderProbeLoadedPath()
+				if p == "" {
+					ok = 0
+				}
+			} else {
+				ok = 0
+			}
+		} else {
+			let path = if i % 2 == 0 {
+				"/valid/libswitch_a.so"
+			} else {
+				"/valid/libswitch_b.so"
+			}
+			match LoaderProbeLoadLibraryFrom(path) {
+				.Ok(_) => {}
+				.Err(_) => {
+					ok = 0
+				}
+			}
+		}
+		i += 1
+	}
+	ok
+}

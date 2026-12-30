@@ -1,0 +1,276 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestHugeEnumAndMacroOverflowErrors(t: ^testing.Test) {
+	let validHdr = "enum E { A = 1, BIG = 18446744073709551615, HEX = 0xFFFFFFFFFFFFFFFFULL };"
+	let ir = match ParseCHeader(validHdr) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ParseCHeader failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(ir.enums.Len(), 1)
+	t.Equal(ir.enums[0].items.Len(), 3)
+	t.Equal(ir.enums[0].items[0].value, 1)
+	t.Assert(!ir.enums[0].items[0].isUnsigned && !ir.enums[0].items[0].isU64)
+	t.Equal(ir.enums[0].items[1].value, -1)
+	t.Assert(ir.enums[0].items[1].isUnsigned && ir.enums[0].items[1].isU64)
+	t.Equal(ir.enums[0].items[2].value, -1)
+	t.Assert(ir.enums[0].items[2].isUnsigned && ir.enums[0].items[2].isU64)
+
+	var cfg = BindgenConfig.Default()
+	cfg.mode = .Static
+	let out = match GenerateFromHeader(validHdr, cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(out.Contains("pub alias E = U64"))
+	t.Assert(out.Contains("pub const A: I32 = 1"))
+	t.Assert(out.Contains("pub const BIG: U64 = 0xFFFFFFFFFFFFFFFF"))
+	t.Assert(out.Contains("pub const HEX: U64 = 0xFFFFFFFFFFFFFFFF"))
+
+	// Explicit enum overflow must be an error, not a silently retained/zero value.
+	match ParseCHeader("enum E { A = 1, OVER = 18446744073709551616, NEXT };") {
+		.Ok(_) => t.Error("expected enum overflow error")
+		.Err(e) => t.Assert(e.message.Contains("overflow"))
+	}
+	// Implicit auto-increment past U64 max must also be an error.
+	match ParseCHeader("enum E { BIG = 18446744073709551615, NEXT };") {
+		.Ok(_) => t.Error("expected implicit enum increment overflow error")
+		.Err(e) => t.Assert(e.message.Contains("overflow"))
+	}
+	// Huge #define overflow must be reported, not silently dropped.
+	match ParseCHeader("#define BIG_OVER 18446744073709551616\n") {
+		.Ok(_) => t.Error("expected macro overflow error")
+		.Err(e) => t.Assert(e.message.Contains("overflow"))
+	}
+	match ParseCHeader("static const unsigned long long X = 18446744073709551616;\n") {
+		.Ok(_) => t.Error("expected static const overflow error")
+		.Err(e) => t.Assert(e.message.Contains("overflow"))
+	}
+	// Valid U64-max #define still parses as U64.
+	let okMacro = match GenerateFromHeader("#define BIG_OK 18446744073709551615\n", cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(okMacro.Contains("pub const BIG_OK: U64 = 0xFFFFFFFFFFFFFFFF"))
+}
+
+@Test
+fun TestInvalidArrayDimensionsRejected(t: ^testing.Test) {
+	match ParseCHeader("typedef struct BadArr { int x[1 +]; } BadArr;\n") {
+		.Ok(_) => t.Error("expected malformed array dimension error")
+		.Err(e) => t.Assert(e.message.Contains("array dimension"))
+	}
+	match ParseCHeader("typedef struct BadArr { int x[UNKNOWN_DIM]; } BadArr;\n") {
+		.Ok(_) => t.Error("expected unresolved array dimension error")
+		.Err(e) => t.Assert(e.message.Contains("array dimension"))
+	}
+	match ParseCHeader("typedef struct GoodArr { int x[2 + 2]; } GoodArr;\n") {
+		.Ok(ir) => t.Equal(ir.records[0].fields.Len(), 1)
+		.Err(e) => t.Fail("valid array dimension rejected: " + e.ToString())
+	}
+}
+
+@Test
+fun TestComplexCDeclarationsNestedFuncPtrsAndAnonRecords(t: ^testing.Test) {
+	let hdr = """
+		typedef long MyLong;
+		typedef MyLong MyLongAlias;
+		typedef int (*(*FactoryFn)(int))(const char *);
+		typedef void (**DoubleCbPtr)(int);
+
+		typedef struct ComplexBox {
+			const char * const * restrict * triple_ptr;
+			int (*handlers[4])(void *ctx);
+			struct {
+				int tag;
+				union {
+					float fval;
+					int ival;
+				};
+			} items[3];
+		} ComplexBox;
+
+		typedef struct PortablePacket {
+			uint32_t magic;
+			uint64_t seq;
+			uint8_t flags;
+		} PortablePacket;
+
+		typedef struct AbiDivergent {
+			MyLongAlias count;
+			void *ctx;
+		} AbiDivergent;
+
+		void (*get_handler(int sig, void (*cb)(int)))(int);
+		int copy_buf(const int * restrict src, int * restrict dst, size_t n);
+		"""
+	let ir = match ParseCHeader(hdr) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ParseCHeader failed: " + e.ToString())
+			return
+		}
+	}
+
+	// 1. Nested function pointer typedef `FactoryFn` returns `FuncPtr(Int, [Pointer(Char)])`.
+	var foundFactory = false
+	var foundDoubleCb = false
+	for td in ir.typedefs {
+		if td.name == "FactoryFn" {
+			foundFactory = true
+			match *td.target {
+				.FuncPtr(retTy, params) => {
+					t.Equal(params.Len(), 1)
+					match *retTy {
+						.FuncPtr(_, innerParams) => t.Equal(innerParams.Len(), 1)
+						_ => t.Fail("FactoryFn return type should be nested FuncPtr")
+					}
+				}
+				_ => t.Fail("FactoryFn should be FuncPtr")
+			}
+		} else if td.name == "DoubleCbPtr" {
+			foundDoubleCb = true
+			match *td.target {
+				.Pointer(inner) => match *inner {
+					.FuncPtr(_, params) => t.Equal(params.Len(), 1)
+					_ => t.Fail("DoubleCbPtr inner type should be FuncPtr")
+				}
+				_ => t.Fail("DoubleCbPtr should be Pointer(FuncPtr)")
+			}
+		}
+	}
+	t.Assert(foundFactory, "FactoryFn typedef parsed")
+	t.Assert(foundDoubleCb, "DoubleCbPtr typedef parsed")
+
+	// 2. Top-level function returning a function pointer `get_handler`.
+	var foundGetHandler = false
+	for fn in ir.funcs {
+		if fn.name == "get_handler" {
+			foundGetHandler = true
+			t.Equal(fn.params.Len(), 2)
+			match *fn.ret {
+				.FuncPtr(_, retParams) => t.Equal(retParams.Len(), 1)
+				_ => t.Fail("get_handler should return FuncPtr")
+			}
+		}
+	}
+	t.Assert(foundGetHandler, "get_handler parsed")
+
+	// 3. ComplexBox fields: triple pointer, array[4] of func ptrs, items[3] of anonymous struct w/ nested union.
+	var foundComplex = false
+	for rec in ir.records {
+		if rec.name == "ComplexBox" {
+			foundComplex = true
+			t.Equal(rec.fields.Len(), 3)
+			// triple_ptr: ***char
+			match *rec.fields[0].ty {
+				.Pointer(p1) => match *p1 {
+					.Pointer(p2) => match *p2 {
+						.Pointer(_) => {}
+						_ => t.Fail("triple_ptr level 3 should be Pointer")
+					}
+					_ => t.Fail("triple_ptr level 2 should be Pointer")
+				}
+				_ => t.Fail("triple_ptr level 1 should be Pointer")
+			}
+			// handlers[4]: Array(FuncPtr, 4)
+			match *rec.fields[1].ty {
+				.Array(elem, len) => {
+					t.Equal(len, 4)
+					match *elem {
+						.FuncPtr(_, _) => {}
+						_ => t.Fail("handlers element should be FuncPtr")
+					}
+				}
+				_ => t.Fail("handlers should be Array[FuncPtr, 4]")
+			}
+			// items[3]: Array(Named(__anon_*), 3)
+			match *rec.fields[2].ty {
+				.Array(_, len) => t.Equal(len, 3)
+				_ => t.Fail("items should be Array[anon, 3]")
+			}
+		}
+	}
+	t.Assert(foundComplex, "ComplexBox parsed")
+
+	// 4. Multi-hop typedef chain resolution + cycle rejection.
+	let tdMap = BuildTypedefMap(ir)
+	match ResolveTypedefChain(CType.Named("MyLongAlias"), tdMap, 16) {
+		.Ok(.Long) => {}
+		_ => t.Fail("MyLongAlias should resolve through MyLong to CType.Long")
+	}
+	let cyclic: Map[String, ^CType] = [:]
+	cyclic.Set("A", box CType.Named("B"))
+	cyclic.Set("B", box CType.Named("A"))
+	match ResolveTypedefChain(CType.Named("A"), cyclic, 16) {
+		.Err(e) => t.Assert(e.message.Contains("cyclic"))
+		.Ok(_) => t.Fail("cyclic typedef must be rejected")
+	}
+
+	// 5. Cross-platform C ABI layout & alignment checks (LP64 vs LLP64 vs ILP32).
+	// PortablePacket: u32(0..4) + pad(4..8) + u64(8..16) + u8(16..17) + tail pad(17..24) = 24B, align 8 on ALL ABIs.
+	let pLp64 = match ComputeTypeLayout(CType.Named("PortablePacket"), ir, .Lp64) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pIlp32 = match ComputeTypeLayout(CType.Named("PortablePacket"), ir, .Ilp32) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(pLp64.size, 24)
+	t.Equal(pLp64.align, 8)
+	t.Equal(pIlp32.size, 24)
+	t.Equal(pIlp32.align, 8)
+
+	// AbiDivergent: MyLongAlias (long) + void*: LP64 = 16B/8, LLP64 = 16B/8 (4B + 4B pad + 8B), ILP32 = 8B/4.
+	let dLp64 = match ComputeTypeLayout(CType.Named("AbiDivergent"), ir, .Lp64) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let dIlp32 = match ComputeTypeLayout(CType.Named("AbiDivergent"), ir, .Ilp32) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(dLp64.size, 16)
+	t.Equal(dLp64.align, 8)
+	t.Equal(dIlp32.size, 8)
+	t.Equal(dIlp32.align, 4)
+
+	// CheckCrossPlatformAlignment flags AbiDivergent & ComplexBox, NOT PortablePacket.
+	let warns = CheckCrossPlatformAlignment(ir)
+	var warnedDivergent = false
+	var warnedPortable = false
+	for w in warns {
+		if w.recordName == "AbiDivergent" {
+			warnedDivergent = true
+		}
+		if w.recordName == "PortablePacket" {
+			warnedPortable = true
+		}
+	}
+	t.Assert(warnedDivergent, "AbiDivergent should trigger cross-platform alignment warning")
+	t.Assert(!warnedPortable, "PortablePacket must NOT trigger cross-platform alignment warning")
+}

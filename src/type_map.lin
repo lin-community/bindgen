@@ -341,7 +341,7 @@ pub fun MapCType(ty: CType, isReturn: Bool, knownTypes: Map[String, String]) -> 
 
 /// Formats a nullable C function pointer type `?ffi.CFunc[(P1, P2) -> Ret]`.
 pub fun MapFuncPtrType(ret: CType, params: List[^CType], knownTypes: Map[String, String]) -> String {
-	let sb = StringBuilder.New()
+	let sb = StringBuilder.WithCapacity(64)
 	sb.Append("?ffi.CFunc[(")
 	var i: I64 = 0
 	for i < params.Len() {

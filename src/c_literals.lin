@@ -1,0 +1,498 @@
+//! Built-in lightweight C header preprocessor, lexer, and recursive-descent parser.
+
+import std.strings
+
+enum CTokKind {
+	Ident
+	IntLit
+	StrLit
+	Sym
+	Eof
+}
+
+struct CTok {
+	kind: CTokKind
+	text: String
+	intVal: I64
+}
+
+@NoGC
+fun IsIdentStart(b: U8) -> Bool {
+	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
+}
+
+@NoGC
+fun IsIdentCont(b: U8) -> Bool {
+	IsIdentStart(b) || (b >= b'0' && b <= b'9')
+}
+
+@NoGC
+fun IsDigit(b: U8) -> Bool {
+	b >= b'0' && b <= b'9'
+}
+
+@NoGC
+fun HexDigitVal(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0') as I64
+	}
+	if b >= b'a' && b <= b'f' {
+		return 10 + (b - b'a') as I64
+	}
+	if b >= b'A' && b <= b'F' {
+		return 10 + (b - b'A') as I64
+	}
+	-1
+}
+
+/// Parses a C integer literal (decimal, hex `0x`, binary `0b`, octal `0...`) ignoring U/L suffixes.
+/// Returns `.None` when the literal's magnitude exceeds `U64` max or the syntax is invalid.
+pub fun ParseCIntLiteral(raw: String) -> ?I64 {
+	let s = raw.Trim()
+	if s.Len() == 0 {
+		return .None
+	}
+	var end = s.Len()
+	for end > 0 {
+		let c = s.ByteAt(end - 1)
+		if c == b'u' || c == b'U' || c == b'l' || c == b'L' {
+			end -= 1
+		} else {
+			break
+		}
+	}
+	if end == 0 {
+		return .None
+	}
+	let core = s[0..end]
+	let maxU64: U64 = 0xFFFFFFFFFFFFFFFF as U64
+	var base: U64 = 10 as U64
+	var i: I64 = 0
+	var digitsStart: I64 = 0
+	if core.Len() >= 2 && core.ByteAt(0) == b'0' && (core.ByteAt(1) == b'x' || core.ByteAt(1) == b'X') {
+		base = 16 as U64
+		digitsStart = 2
+	} else if core.Len() >= 2 && core.ByteAt(0) == b'0' && (core.ByteAt(1) == b'b' || core.ByteAt(1) == b'B') {
+		base = 2 as U64
+		digitsStart = 2
+	} else if core.Len() >= 2 && core.ByteAt(0) == b'0' {
+		base = 8 as U64
+		digitsStart = 1
+	}
+	i = digitsStart
+	var acc: U64 = 0 as U64
+	var anyDigit = false
+	for i < core.Len() {
+		let b = core.ByteAt(i)
+		if b == b'\'' {
+			i += 1
+			continue
+		}
+		var d: I64 = -1
+		if base == 16 as U64 {
+			d = HexDigitVal(b)
+		} else if base == 2 as U64 {
+			d = if b == b'0' {
+				0
+			} else if b == b'1' {
+				1
+			} else {
+				-1
+			}
+		} else if base == 8 as U64 {
+			d = if b >= b'0' && b <= b'7' {
+				(b - b'0') as I64
+			} else {
+				-1
+			}
+		} else {
+			d = if IsDigit(b) { (b - b'0') as I64 } else { -1 }
+		}
+		if d < 0 {
+			return .None
+		}
+		anyDigit = true
+		let du = d as U64
+		if acc > (maxU64 - du) / base {
+			return .None
+		}
+		acc = acc * base + du
+		i += 1
+	}
+	if !anyDigit {
+		return .None
+	}
+	.Some(acc as I64)
+}
+
+fun HasUnsigned64Marker(expr: String) -> Bool {
+	if expr.Contains("Uint64") || expr.Contains("uint64_t") || expr.Contains("unsigned long long") {
+		return true
+	}
+	let n = expr.Len()
+	var i: I64 = 0
+	for i < n {
+		if IsDigit(expr.ByteAt(i)) {
+			let start = i
+			for i < n && (IsIdentCont(expr.ByteAt(i)) || expr.ByteAt(i) == b'\'') {
+				i += 1
+			}
+			let lit = expr[start..i]
+			var uCount: I64 = 0
+			var lCount: I64 = 0
+			var j = lit.Len() - 1
+			for j >= 0 {
+				let c = lit.ByteAt(j)
+				if c == b'u' || c == b'U' {
+					uCount += 1
+					j -= 1
+				} else if c == b'l' || c == b'L' {
+					lCount += 1
+					j -= 1
+				} else {
+					break
+				}
+			}
+			if uCount > 0 && lCount >= 2 {
+				return true
+			}
+		} else {
+			i += 1
+		}
+	}
+	false
+}
+
+fun HasUnsignedMarker(expr: String) -> Bool {
+	if HasUnsigned64Marker(expr) {
+		return true
+	}
+	if expr.Contains("Uint32") || expr.Contains("uint32_t") || expr.Contains("unsigned") {
+		return true
+	}
+	let n = expr.Len()
+	var i: I64 = 0
+	for i < n {
+		if IsDigit(expr.ByteAt(i)) {
+			let start = i
+			for i < n && (IsIdentCont(expr.ByteAt(i)) || expr.ByteAt(i) == b'\'') {
+				i += 1
+			}
+			let lit = expr[start..i]
+			if HasUnsignedSuffix(lit) {
+				return true
+			}
+		} else {
+			i += 1
+		}
+	}
+	false
+}
+
+fun HasUnsignedSuffix(raw: String) -> Bool {
+	var i = raw.Len() - 1
+	for i >= 0 {
+		let c = raw.ByteAt(i)
+		if c == b'u' || c == b'U' {
+			return true
+		}
+		if c == b'l' || c == b'L' {
+			i -= 1
+		} else {
+			break
+		}
+	}
+	false
+}
+
+/// Returns true when `expr` contains an integer literal whose bit pattern exceeds `I64` max
+/// (so its C type is an unsigned 64-bit type even without a `U`/`ULL` suffix).
+fun HasHugeUnsignedLiteral(expr: String) -> Bool {
+	let n = expr.Len()
+	var i: I64 = 0
+	for i < n {
+		if IsDigit(expr.ByteAt(i)) {
+			let start = i
+			for i < n && (IsIdentCont(expr.ByteAt(i)) || expr.ByteAt(i) == b'\'') {
+				i += 1
+			}
+			let lit = expr[start..i]
+			if let .Some(v) = ParseCIntLiteral(lit) {
+				if v < 0 {
+					return true
+				}
+			}
+		} else {
+			i += 1
+		}
+	}
+	false
+}
+
+/// Returns true when `raw` is a syntactically valid C integer literal whose value exceeds `U64` max.
+fun IsOverflowingIntLiteral(raw: String) -> Bool {
+	let s = raw.Trim()
+	if s.Len() == 0 {
+		return false
+	}
+	var end = s.Len()
+	for end > 0 {
+		let c = s.ByteAt(end - 1)
+		if c == b'u' || c == b'U' || c == b'l' || c == b'L' {
+			end -= 1
+		} else {
+			break
+		}
+	}
+	if end == 0 {
+		return false
+	}
+	let core = s[0..end]
+	var base: I64 = 10
+	var start: I64 = 0
+	if core.Len() >= 2 && core.ByteAt(0) == b'0' && (core.ByteAt(1) == b'x' || core.ByteAt(1) == b'X') {
+		base = 16
+		start = 2
+	} else if core.Len() >= 2 && core.ByteAt(0) == b'0' && (core.ByteAt(1) == b'b' || core.ByteAt(1) == b'B') {
+		base = 2
+		start = 2
+	} else if core.Len() >= 2 && core.ByteAt(0) == b'0' {
+		base = 8
+		start = 1
+	}
+	if start >= core.Len() {
+		return false
+	}
+	var anyDigit = false
+	var i = start
+	for i < core.Len() {
+		let b = core.ByteAt(i)
+		if b == b'\'' {
+			i += 1
+			continue
+		}
+		var valid = false
+		if base == 16 {
+			valid = HexDigitVal(b) >= 0
+		} else if base == 2 {
+			valid = b == b'0' || b == b'1'
+		} else if base == 8 {
+			valid = b >= b'0' && b <= b'7'
+		} else {
+			valid = IsDigit(b)
+		}
+		if !valid {
+			return false
+		}
+		anyDigit = true
+		i += 1
+	}
+	if !anyDigit {
+		return false
+	}
+	ParseCIntLiteral(raw) == .None
+}
+
+/// Returns true when `expr` contains an integer literal whose value exceeds `U64` max.
+fun HasOverflowingIntLiteral(expr: String) -> Bool {
+	let n = expr.Len()
+	var i: I64 = 0
+	for i < n {
+		if IsDigit(expr.ByteAt(i)) {
+			let start = i
+			for i < n && (IsIdentCont(expr.ByteAt(i)) || expr.ByteAt(i) == b'\'') {
+				i += 1
+			}
+			if IsOverflowingIntLiteral(expr[start..i]) {
+				return true
+			}
+		} else {
+			i += 1
+		}
+	}
+	false
+}
+
+/// Strips C line (`//`) and block (`/* */`) comments while preserving strings and line structure.
+fun StripComments(src: String) -> String {
+	if !src.Contains("/") {
+		return src
+	}
+	let sb = StringBuilder.WithCapacity(src.Len())
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = src.ByteAt(i)
+		if b == b'\r' {
+			i += 1
+			continue
+		}
+		if b == b'"' || b == b'\'' {
+			let quote = b
+			sb.AppendByte(b)
+			i += 1
+			for i < n {
+				let c = src.ByteAt(i)
+				if c == b'\r' {
+					i += 1
+					continue
+				}
+				sb.AppendByte(c)
+				i += 1
+				if c == b'\\' && i < n {
+					let next = src.ByteAt(i)
+					if next != b'\r' {
+						sb.AppendByte(next)
+					}
+					i += 1
+				} else if c == quote {
+					break
+				}
+			}
+			continue
+		}
+		if b == b'/' && i + 1 < n {
+			let next = src.ByteAt(i + 1)
+			if next == b'/' {
+				i += 2
+				for i < n && src.ByteAt(i) != b'\n' {
+					i += 1
+				}
+				continue
+			}
+			if next == b'*' {
+				i += 2
+				sb.AppendByte(b' ')
+				for i + 1 < n {
+					if src.ByteAt(i) == b'*' && src.ByteAt(i + 1) == b'/' {
+						i += 2
+						break
+					}
+					if src.ByteAt(i) == b'\n' {
+						sb.AppendByte(b'\n')
+					}
+					i += 1
+				}
+				continue
+			}
+		}
+		sb.AppendByte(b)
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Joins backslash-newline line continuations (`\\\n`) into single logical lines.
+fun JoinLineContinuations(src: String) -> String {
+	if !src.Contains("\\\n") {
+		return src
+	}
+	let sb = StringBuilder.WithCapacity(src.Len())
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		if src.ByteAt(i) == b'\\' && i + 1 < n && src.ByteAt(i + 1) == b'\n' {
+			i += 2
+			continue
+		}
+		sb.AppendByte(src.ByteAt(i))
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Decodes one C escape sequence starting at `src[pos]` (the byte after `\\`), advancing `pos`.
+@NoGC
+fun ParseCEscape(src: String, var pos: I64) -> I64 {
+	if pos >= src.Len() {
+		return 0
+	}
+	let e = src.ByteAt(pos)
+	pos += 1
+	if e == b'n' {
+		return 10
+	}
+	if e == b'r' {
+		return 13
+	}
+	if e == b't' {
+		return 9
+	}
+	if e == b'a' {
+		return 7
+	}
+	if e == b'b' {
+		return 8
+	}
+	if e == b'f' {
+		return 12
+	}
+	if e == b'v' {
+		return 11
+	}
+	if e == b'\\' {
+		return 92
+	}
+	if e == b'\'' {
+		return 39
+	}
+	if e == b'"' {
+		return 34
+	}
+	if e == b'?' {
+		return 63
+	}
+	if e == b'x' {
+		var v: I64 = 0
+		var digits = 0
+		for pos < src.Len() {
+			let h = HexDigitVal(src.ByteAt(pos))
+			if h < 0 {
+				break
+			}
+			if v <= 0x7FFFFF {
+				v = v * 16 + h
+			}
+			pos += 1
+			digits += 1
+		}
+		if digits == 0 {
+			return b'x' as I64
+		}
+		return v & 0xFF
+	}
+	if e >= b'0' && e <= b'7' {
+		var v: I64 = (e - b'0') as I64
+		var count = 1
+		for count < 3 && pos < src.Len() {
+			let c = src.ByteAt(pos)
+			if c < b'0' || c > b'7' {
+				break
+			}
+			v = v * 8 + (c - b'0') as I64
+			pos += 1
+			count += 1
+		}
+		return v & 0xFF
+	}
+	e as I64
+}
+
+/// Unescapes a C string literal body (without surrounding quotes).
+fun UnescapeCString(raw: String) -> String {
+	let sb = StringBuilder.WithCapacity(raw.Len())
+	let n = raw.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = raw.ByteAt(i)
+		if b == b'\\' && i + 1 < n {
+			i += 1
+			let v = ParseCEscape(raw, var i)
+			sb.AppendByte((v & 0xFF) as U8)
+		} else {
+			sb.AppendByte(b)
+			i += 1
+		}
+	}
+	sb.Build()
+}

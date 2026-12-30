@@ -1,0 +1,382 @@
+//! C preprocessor macro tokenizer, argument parser, and recursive expander.
+
+import std.strings
+
+// --- Macro Expansion Engine ---
+
+fun TokenizeMacroBody(body: String) -> List[MacroTok] {
+	let toks: List[MacroTok] = []
+	let n = body.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = body.ByteAt(i)
+		if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+			let start = i
+			for i < n {
+				let c = body.ByteAt(i)
+				if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
+					i += 1
+				} else {
+					break
+				}
+			}
+			toks.Push(MacroTok{
+				isWS: true
+				isIdent: false
+				isPaste: false
+				text: body[start..i]
+			})
+			continue
+		}
+		if b == b'"' || b == b'\'' {
+			let quote = b
+			let start = i
+			i += 1
+			for i < n {
+				let c = body.ByteAt(i)
+				if c == b'\\' && i + 1 < n {
+					i += 2
+				} else if c == quote {
+					i += 1
+					break
+				} else {
+					i += 1
+				}
+			}
+			toks.Push(MacroTok{
+				isWS: false
+				isIdent: false
+				isPaste: false
+				text: body[start..i]
+			})
+			continue
+		}
+		if b == b'#' && i + 1 < n && body.ByteAt(i + 1) == b'#' {
+			toks.Push(MacroTok{
+				isWS: false
+				isIdent: false
+				isPaste: true
+				text: "##"
+			})
+			i += 2
+			continue
+		}
+		if IsIdentStart(b) {
+			let start = i
+			for i < n && IsIdentCont(body.ByteAt(i)) {
+				i += 1
+			}
+			toks.Push(MacroTok{
+				isWS: false
+				isIdent: true
+				isPaste: false
+				text: body[start..i]
+			})
+			continue
+		}
+		toks.Push(MacroTok{
+			isWS: false
+			isIdent: false
+			isPaste: false
+			text: body[i..i + 1]
+		})
+		i += 1
+	}
+	toks
+}
+
+fun ResolveMacroParam(tok: MacroTok, argMap: Map[String, String], isVariadic: Bool, vaArgs: String) -> String {
+	if tok.isIdent {
+		if isVariadic && tok.text == "__VA_ARGS__" {
+			return vaArgs
+		}
+		if let .Some(v) = argMap.Get(tok.text) {
+			return v
+		}
+	}
+	tok.text
+}
+
+fun NextNonWSMacroTok(toks: List[MacroTok], start: I64) -> I64 {
+	var j = start
+	for j < toks.Len() && toks[j].isWS {
+		j += 1
+	}
+	j
+}
+
+fun SubstituteMacroBody(fm: FuncMacro, args: List[String]) -> String {
+	let argMap: Map[String, String] = [:]
+	var pi: I64 = 0
+	for pi < fm.params.Len() {
+		let val = if pi < args.Len() { args[pi] } else { "" }
+		argMap.Set(fm.params[pi], val)
+		pi += 1
+	}
+	var vaArgs = ""
+	if fm.isVariadic && args.Len() > fm.params.Len() {
+		let vsb = StringBuilder.WithCapacity(64)
+		var vi = fm.params.Len()
+		for vi < args.Len() {
+			if vi > fm.params.Len() {
+				vsb.Append(", ")
+			}
+			vsb.Append(args[vi])
+			vi += 1
+		}
+		vaArgs = vsb.Build()
+	}
+
+	let toks = TokenizeMacroBody(fm.body)
+	let sb = StringBuilder.WithCapacity(fm.body.Len() + 32)
+	var i: I64 = 0
+	for i < toks.Len() {
+		let cur = toks[i]
+		if cur.isWS {
+			sb.Append(cur.text)
+			i += 1
+			continue
+		}
+		// GNU variadic comma elision: `, ## __VA_ARGS__`
+		if !cur.isIdent && !cur.isPaste && cur.text == "," && fm.isVariadic {
+			let n1 = NextNonWSMacroTok(toks, i + 1)
+			if n1 < toks.Len() && toks[n1].isPaste {
+				let n2 = NextNonWSMacroTok(toks, n1 + 1)
+				if n2 < toks.Len() && toks[n2].isIdent && toks[n2].text == "__VA_ARGS__" {
+					if vaArgs.Len() > 0 {
+						sb.Append(", ")
+						sb.Append(vaArgs)
+					}
+					i = n2 + 1
+					continue
+				}
+			}
+		}
+		// Stringification: `#PARAM`
+		if !cur.isIdent && !cur.isPaste && cur.text == "#" {
+			let n1 = NextNonWSMacroTok(toks, i + 1)
+			if n1 < toks.Len() && toks[n1].isIdent {
+				let isKnown = (fm.isVariadic && toks[n1].text == "__VA_ARGS__") || argMap.Has(toks[n1].text)
+				if isKnown {
+					let raw = ResolveMacroParam(toks[n1], argMap, fm.isVariadic, vaArgs)
+					sb.Append("\"")
+					var k: I64 = 0
+					for k < raw.Len() {
+						let c = raw.ByteAt(k)
+						if c == b'"' || c == b'\\' {
+							sb.AppendByte(b'\\')
+						}
+						sb.AppendByte(c)
+						k += 1
+					}
+					sb.Append("\"")
+					i = n1 + 1
+					continue
+				}
+			}
+		}
+		// Token pasting: `A ## B [## C ...]`
+		let nextIdx = NextNonWSMacroTok(toks, i + 1)
+		if nextIdx < toks.Len() && toks[nextIdx].isPaste {
+			let pasted = StringBuilder.WithCapacity(64)
+			pasted.Append(ResolveMacroParam(cur, argMap, fm.isVariadic, vaArgs))
+			var cursor = nextIdx
+			for cursor < toks.Len() && toks[cursor].isPaste {
+				let rhsIdx = NextNonWSMacroTok(toks, cursor + 1)
+				if rhsIdx >= toks.Len() {
+					cursor += 1
+					break
+				}
+				pasted.Append(ResolveMacroParam(toks[rhsIdx], argMap, fm.isVariadic, vaArgs))
+				cursor = NextNonWSMacroTok(toks, rhsIdx + 1)
+				i = rhsIdx
+			}
+			sb.Append(pasted.Build())
+			i += 1
+			continue
+		}
+		if cur.isPaste {
+			i += 1
+			continue
+		}
+		sb.Append(ResolveMacroParam(cur, argMap, fm.isVariadic, vaArgs))
+		i += 1
+	}
+	sb.Build()
+}
+
+struct MacroCallArgsResult {
+	args: List[String]
+	endPos: I64
+	ok: Bool
+}
+
+fun ParseMacroCallArgs(src: String, openParenPos: I64) -> MacroCallArgsResult {
+	let args: List[String] = []
+	let n = src.Len()
+	var i = openParenPos + 1
+	var depth: I64 = 1
+	var argStart = i
+	for i < n && depth > 0 {
+		let b = src.ByteAt(i)
+		if b == b'"' || b == b'\'' {
+			let quote = b
+			i += 1
+			for i < n {
+				let c = src.ByteAt(i)
+				if c == b'\\' && i + 1 < n {
+					i += 2
+				} else if c == quote {
+					i += 1
+					break
+				} else {
+					i += 1
+				}
+			}
+			continue
+		}
+		if b == b'(' {
+			depth += 1
+			i += 1
+			continue
+		}
+		if b == b')' {
+			depth -= 1
+			if depth == 0 {
+				let piece = src[argStart..i].Trim()
+				if args.Len() > 0 || piece.Len() > 0 {
+					args.Push(piece)
+				}
+				return MacroCallArgsResult{ args: args; endPos: i + 1; ok: true }
+			}
+			i += 1
+			continue
+		}
+		if b == b',' && depth == 1 {
+			args.Push(src[argStart..i].Trim())
+			i += 1
+			argStart = i
+			continue
+		}
+		i += 1
+	}
+	MacroCallArgsResult{ args: args; endPos: openParenPos; ok: false }
+}
+
+fun ExpandMacrosRec(
+	src: String,
+	objMacros: Map[String, ?String],
+	funcMacros: Map[String, ?FuncMacro],
+	expanding: Map[String, Bool],
+	depth: I64,
+) -> String {
+	if depth >= 16 || src.Len() == 0 || (objMacros.Len() == 0 && funcMacros.Len() == 0) {
+		return src
+	}
+	let hasFuncMacros = funcMacros.Len() > 0
+	let hasObjMacros = objMacros.Len() > 0
+	let checkExpanding = depth > 0
+	let sb = StringBuilder.WithCapacity(src.Len() + 32)
+	let bs = src.Bytes()
+	let n = bs.Len()
+	var i: I64 = 0
+	var lastEmit: I64 = 0
+	var changed = false
+	for i < n {
+		let b = bs[i]
+		if b == b'"' || b == b'\'' {
+			let quote = b
+			i += 1
+			for i < n {
+				let c = bs[i]
+				i += 1
+				if c == b'\\' && i < n {
+					i += 1
+				} else if c == quote {
+					break
+				}
+			}
+			continue
+		}
+		if IsIdentStart(b) {
+			let start = i
+			for i < n && IsIdentCont(bs[i]) {
+				i += 1
+			}
+			let ident = src[start..i]
+			if checkExpanding && expanding.GetOr(ident, false) {
+				continue
+			}
+			if hasFuncMacros {
+				if let .Some(fmOpt) = funcMacros.Get(ident) {
+					if let .Some(fm) = fmOpt {
+						// Look ahead past whitespace for `(`
+						var lp = i
+						for lp < n {
+							let wb = bs[lp]
+							if wb == b' ' || wb == b'\t' || wb == b'\n' || wb == b'\r' {
+								lp += 1
+							} else {
+								break
+							}
+						}
+						if lp < n && bs[lp] == b'(' {
+							let callRes = ParseMacroCallArgs(src, lp)
+							if callRes.ok {
+								if !changed {
+									changed = true
+								}
+								if start > lastEmit {
+									sb.Append(src[lastEmit..start])
+								}
+								let substituted = SubstituteMacroBody(fm, callRes.args)
+								expanding.Set(ident, true)
+								let expanded = ExpandMacrosRec(substituted, objMacros, funcMacros, expanding, depth + 1)
+								expanding.Set(ident, false)
+								sb.AppendByte(b' ')
+								sb.Append(expanded)
+								sb.AppendByte(b' ')
+								i = callRes.endPos
+								lastEmit = i
+								continue
+							}
+						}
+					}
+				}
+			}
+			if hasObjMacros {
+				if let .Some(repOpt) = objMacros.Get(ident) {
+					if let .Some(rep) = repOpt {
+						if !changed {
+							changed = true
+						}
+						if start > lastEmit {
+							sb.Append(src[lastEmit..start])
+						}
+						if rep.Len() > 0 {
+							expanding.Set(ident, true)
+							let expanded = ExpandMacrosRec(rep, objMacros, funcMacros, expanding, depth + 1)
+							expanding.Set(ident, false)
+							sb.AppendByte(b' ')
+							sb.Append(expanded)
+							sb.AppendByte(b' ')
+						} else {
+							sb.AppendByte(b' ')
+						}
+						lastEmit = i
+						continue
+					}
+				}
+			}
+			continue
+		}
+		i += 1
+	}
+	if !changed {
+		return src
+	}
+	if lastEmit < n {
+		sb.Append(src[lastEmit..n])
+	}
+	sb.Build()
+}

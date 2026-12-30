@@ -1,0 +1,339 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.process
+import std.testing
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestDynamicLoaderProbeConcurrentAccess(t: ^testing.Test) {
+	LoaderProbeReset()
+	match LoaderProbeLoadLibraryFrom("/valid/libconcurrent_init.so") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("initial load failed: " + e)
+			return
+		}
+	}
+	let tasks: List[Task[I64]] = []
+	var i: I64 = 0
+	for i < 4 {
+		let id = i
+		tasks.Push(spawn { LoaderProbeWorker(id, 60) })
+		i += 1
+	}
+	for task in tasks {
+		t.Equal(task.Join(), 1)
+	}
+	t.Assert(LoaderProbeIsAvailable())
+	match LoaderProbeLoadApi("") {
+		.Ok(api) => t.Assert(api.path.Len() > 0)
+		.Err(e) => t.Fail("default API unavailable after concurrent access: " + e)
+	}
+}
+
+const GENERATED_LOADER_RUNTIME_MAIN: String = """
+	import loader
+	import std.os
+
+	fun TryLoadPath(path: String) -> Bool {
+		match loader.LoadLibraryFrom(path) {
+			.Ok(_) => true
+			.Err(_) => false
+		}
+	}
+
+	fun ListContains(items: List[String], target: String) -> Bool {
+		var i: I64 = 0
+		for i < items.Len() {
+			if items[i] == target { return true }
+			i += 1
+		}
+		false
+	}
+
+	pub fun Main() -> I64 {
+		let cands = ["/usr/lib/libSystem.B.dylib", "libSystem.B.dylib", "libc.so.6", "/lib/x86_64-linux-gnu/libc.so.6", "/lib/aarch64-linux-gnu/libc.so.6", "libm.so.6", "kernel32.dll"]
+		var loaded = ""
+		for c in cands {
+			if TryLoadPath(c) {
+				loaded = c
+				break
+			}
+		}
+		if loaded == "" {
+			Println("SKIP: no loadable system library found")
+			return 0
+		}
+		let beforePath = loader.LoadedLibraryPath()
+		if beforePath != loaded {
+			Println("FAIL: loaded path mismatch")
+			return 10
+		}
+		// Explicit path must attempt only that exact candidate; env/default list remains for "".
+		match os.SetEnv("LIN_LOADERPROBE_LIB", loaded) {
+			.Ok(_) => {}
+			.Err(_) => {
+				Println("FAIL: unable to set env var")
+				return 17
+			}
+		}
+		let exact = loader.CandidateLibraryPaths("/missing/only_this_library.so")
+		if exact.Len() != 1 || exact[0] != "/missing/only_this_library.so" {
+			Println("FAIL: explicit path appended fallback candidates")
+			return 18
+		}
+		let defaults = loader.CandidateLibraryPaths("")
+		if defaults.Len() < 2 || defaults[0] != loaded || !ListContains(defaults, loaded) {
+			Println("FAIL: empty path no longer honors env/default candidates")
+			return 19
+		}
+		match loader.LoadApi("") {
+			.Ok(first) => {
+				match loader.LoadLibraryFrom("/definitely/nonexistent/bindgen_missing_lib.so") {
+					.Ok(_) => {
+						Println("FAIL: nonexistent library unexpectedly loaded")
+						return 11
+					}
+					.Err(err) => {
+						if !err.message.Contains("(tried: /definitely/nonexistent/bindgen_missing_lib.so); set ") {
+							Println("FAIL: explicit missing path attempted fallback candidates: " + err.message)
+							return 20
+						}
+					}
+				}
+				if loader.LoadedLibraryPath() != beforePath {
+					Println("FAIL: loaded path changed after failed replacement")
+					return 12
+				}
+				match loader.LoadApi("") {
+					.Ok(again) => {
+						if again.Handle() != first.Handle() {
+							Println("FAIL: cached API handle changed after failed replacement")
+							return 13
+						}
+					}
+					.Err(_) => {
+						Println("FAIL: cached API lost after failed replacement")
+						return 14
+					}
+				}
+				if !loader.IsAvailable() {
+					Println("FAIL: IsAvailable false after failed replacement")
+					return 15
+				}
+			}
+			.Err(_) => {
+				Println("FAIL: cached LoadApi failed")
+				return 16
+			}
+		}
+		Println("OK")
+		0
+	}
+	"""
+
+@Test
+fun TestGeneratedDynamicLoaderExplicitPathExactCandidates(t: ^testing.Test) {
+	var cfg = BindgenConfig.Default()
+	cfg.mode = .Dynamic
+	cfg.libName = "sqlite"
+	cfg.envVar = "MY_SQLITE_LIB"
+	cfg.extraLibs = ["libsqlite3.dylib"]
+	let out = match GenerateFromHeader("int sqlite3_libversion_number(void);\n", cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Non-empty override branches return before env lookup and platform default candidates.
+	t.Assert(out.Contains("/// A non-empty `overridePath` is exact and never falls back to `envPath` or defaults."))
+	t.Assert(out.Contains("""
+		pub fun ResolveLibraryCandidates(overridePath: String, envPath: String, osName: String) -> List[String] {
+			let list: List[String] = []
+			if overridePath != "" {
+				AppendUnique(list, overridePath)
+				return list
+			}
+			AppendUnique(list, envPath)
+
+		"""))
+	t.Assert(out.Contains("""
+		pub fun CandidateLibraryPaths(overridePath: String) -> List[String] {
+			if overridePath != "" {
+				let exact: List[String] = []
+				exact.Push(overridePath)
+				return exact
+			}
+			let envPath = match os.LookupEnv("MY_SQLITE_LIB") {
+		"""))
+	t.Assert(out.Contains("""
+			let candidates = if overridePath != "" {
+				let exact: List[String] = []
+				exact.Push(overridePath)
+				exact
+			} else {
+				CandidateLibraryPaths("")
+			}
+		"""))
+	t.Assert(!out.Contains("let candidates = CandidateLibraryPaths(overridePath)"))
+	// Default candidates still include env/platform search when empty path is used.
+	t.Assert(out.Contains("libsqlite3.dylib"))
+	t.Assert(out.Contains("/opt/homebrew/lib/libsqlite.dylib"))
+}
+
+@Test
+fun TestGeneratedDynamicLoaderRuntimePreservesStateOnFailure(t: ^testing.Test) {
+	let linBin = match FindLinBinary() {
+		.Some(p) => p
+		.None => {
+			return
+		}
+	}
+	let tmpDir = t.TempDir()
+	_ = fs.EnsureDir(tmpDir + "/src")
+	_ = fs.WriteText(tmpDir + "/lin.toml", """
+		[package]
+		name = "loader_runtime"
+		version = "0.1.0"
+		entry = "src"
+		lin = ">=0.19.1"
+
+		""")
+	var cfg = BindgenConfig.Default()
+	cfg.mode = .Dynamic
+	cfg.libName = "loaderprobe"
+	let generated = match GenerateFromHeader("typedef int LoaderRuntimeOnly;\n", cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = fs.WriteText(tmpDir + "/src/loader.lin", generated)
+	_ = fs.WriteText(tmpDir + "/src/main.lin", GENERATED_LOADER_RUNTIME_MAIN)
+	var cmd = process.Command.New(linBin)
+	cmd.Arg("run")
+	cmd.Arg(".")
+	cmd.CurrentDir(tmpDir)
+	match cmd.Output() {
+		.Ok(o) => {
+			if !o.IsSuccess() {
+				t.Fail("generated loader runtime check failed:\n" + o.stdout + "\n" + o.stderr)
+			} else {
+				t.Assert(o.stdout.Contains("OK") || o.stdout.Contains("SKIP"))
+			}
+		}
+		.Err(e) => t.Fail("failed to run generated loader runtime check: " + e.message)
+	}
+}
+
+@Test
+fun TestGeneratedBindingsUseCoreFfiAndStdFFIHelpers(t: ^testing.Test) {
+	var staticCfg = BindgenConfig.Default()
+	staticCfg.mode = .Static
+	staticCfg.libName = "zstd"
+	let staticOut = match GenerateFromHeader("typedef struct Foo { int x; } Foo;\nvoid f(Foo *p, void *q);\n", staticCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(staticOut.Contains("import core.ffi\n"))
+	t.Assert(!staticOut.Contains("import std.ffi"))
+
+	var dynCfg = BindgenConfig.Default()
+	dynCfg.mode = .Dynamic
+	dynCfg.libName = "zstd"
+	let dynOut = match GenerateFromHeader("void f(void *p);\n", dynCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(dynOut.Contains("import core.ffi\n"))
+	t.Assert(dynOut.Contains("import core.alloc\n"))
+	t.Assert(dynOut.Contains("import std.ffi as sffi\n"))
+	t.Assert(!dynOut.Contains("unsafe ffi.ToCString("))
+	t.Assert(dynOut.Contains("match sffi.ToCString("))
+	t.Assert(dynOut.Contains("unsafe alloc.Free("))
+	t.Assert(!dynOut.Contains("ffi.Free("))
+	t.Assert(dynOut.Contains(".None => .None"))
+}
+
+@Test
+fun TestCallbackArm64Issue152WarningAndParserBounds(t: ^testing.Test) {
+	// 1. Dynamic binding with by-value struct callback emits upstream lin#152 warning and passes lin fmt/check.
+	let cbHeader = """
+		typedef struct Pair16 {
+			long long a;
+			long long b;
+		} Pair16;
+		void register_byval_cb(void (*cb)(Pair16 p));
+		"""
+	var dynCfg = BindgenConfig.Default()
+	dynCfg.mode = .Dynamic
+	dynCfg.libName = "cbdemo"
+	let cbOut = match GenerateFromHeader(cbHeader, dynCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(cbOut.Contains("WARNING(lin#152)"))
+	t.Assert(cbOut.Contains("register_byval_cb"))
+	if let .Some(linBin) = FindLinBinary() {
+		let tmpDir = t.TempDir()
+		_ = fs.EnsureDir(tmpDir)
+		VerifyGeneratedLinFile(t, linBin, tmpDir + "/cb_issue152_dynamic.lin", cbOut)
+	}
+
+	// 2. Pointer-only callback parameter does NOT emit a spurious lin#152 warning.
+	let ptrCbHeader = """
+		typedef struct Pair16 {
+			long long a;
+			long long b;
+		} Pair16;
+		void register_ptr_cb(void (*cb)(Pair16 *p));
+		"""
+	let ptrCbOut = match GenerateFromHeader(ptrCbHeader, dynCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!ptrCbOut.Contains("WARNING(lin#152)"))
+
+	// 3. Include recursion deeper than MAX_INCLUDE_DEPTH (32) returns structured limit error.
+	let incDir = t.TempDir()
+	_ = fs.EnsureDir(incDir)
+	var i: I64 = 0
+	for i <= 34 {
+		let content = if i < 34 {
+			"#include \"h_" + (i + 1).ToString() + ".h\"\n"
+		} else {
+			"int leaf_fn(void);\n"
+		}
+		_ = fs.WriteText(incDir + "/h_" + i.ToString() + ".h", content)
+		i += 1
+	}
+	match GenerateFromFile(incDir + "/h_0.h", BindgenConfig.Default()) {
+		.Ok(_) => t.Fail("expected include depth limit error")
+		.Err(e) => t.Equal(e.kind, "limit")
+	}
+
+	// 4. Unknown CLI flag & missing option values fail cleanly.
+	match ParseCliArgs(["--unknown-flag"]) {
+		.Ok(_) => t.Fail("expected unknown option error")
+		.Err(e) => t.Equal(e.kind, "cli")
+	}
+	match ParseCliArgs(["--mode", "invalid"]) {
+		.Ok(_) => t.Fail("expected invalid mode error")
+		.Err(e) => t.Equal(e.kind, "cli")
+	}
+}

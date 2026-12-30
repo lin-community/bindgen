@@ -1,0 +1,438 @@
+//! C type, pointer, array suffix, enum body, and parameter list parsers.
+
+import std.strings
+
+def CParser {
+	fun RegisterRecord(var self, rec: CRecord) {
+		if rec.name.Len() == 0 {
+			return
+		}
+		if let .Some(idx) = self.recordIndex.Get(rec.name) {
+			// Upgrade opaque forward declaration when full definition arrives.
+			if self.ir.records[idx].isOpaque && !rec.isOpaque {
+				self.ir.records[idx] = rec
+			}
+			return
+		}
+		let idx = self.ir.records.Len()
+		self.ir.records.Push(rec)
+		self.recordIndex.Set(rec.name, idx)
+	}
+
+	/// Collects raw expression tokens until one of the stop symbols (respecting nesting) and evaluates via `EvalCConstExpr`.
+
+	fun ParseAndEvalExprRaw(var self, stop1: String, stop2: String) -> ExprEvalResult {
+		let sb = StringBuilder.WithCapacity(64)
+		var parenDepth: I64 = 0
+		var bracketDepth: I64 = 0
+		for !self.IsEof() {
+			if parenDepth == 0 && bracketDepth == 0 {
+				if self.IsSym(stop1) || (stop2.Len() > 0 && self.IsSym(stop2)) {
+					break
+				}
+			}
+			if self.IsSym("(") {
+				parenDepth += 1
+			}
+			if self.IsSym(")") {
+				if parenDepth == 0 {
+					break
+				}
+				parenDepth -= 1
+			}
+			if self.IsSym("[") {
+				bracketDepth += 1
+			}
+			if self.IsSym("]") {
+				if bracketDepth == 0 {
+					break
+				}
+				bracketDepth -= 1
+			}
+			let t = self.Advance()
+			sb.Append(t.text)
+			sb.Append(" ")
+		}
+		let raw = sb.Build().Trim()
+		ExprEvalResult{ raw: raw; value: EvalCConstExpr(raw, self.constMap) }
+	}
+
+	fun ParseAndEvalExpr(var self, stop1: String, stop2: String) -> ?I64 {
+		self.ParseAndEvalExprRaw(stop1, stop2).value
+	}
+
+	/// Parses a base C type specifier (without pointer stars or array suffixes).
+
+	fun ParseBaseType(var self) -> ?^CType {
+		self.SkipQualifiers()
+		if self.IsEof() {
+			return .None
+		}
+
+		// Handle `struct Foo`, `union Foo`, `enum Foo`
+		if self.IsIdent("struct") || self.IsIdent("union") || self.IsIdent("enum") {
+			let kw = self.Advance().text
+			self.SkipQualifiers()
+			var tag = ""
+			match self.Cur().kind {
+				.Ident => {
+					tag = self.Advance().text
+				}
+				_ => {}
+			}
+			if kw == "enum" {
+				if self.IsSym("{") {
+					let items = self.ParseEnumBody()
+					if tag.Len() > 0 {
+						self.ir.enums.Push(CEnum{ name: tag; items: items })
+						return .Some(box CType.Named(tag))
+					}
+					self.ir.enums.Push(CEnum{ name: ""; items: items })
+				}
+				if tag.Len() > 0 {
+					return .Some(box CType.Named(tag))
+				}
+				return .Some(box CType.Int)
+			}
+			let isUnion = kw == "union"
+			if self.IsSym("{") {
+				let body = self.ParseRecordBody()
+				if tag.Len() > 0 {
+					self.RegisterRecord(CRecord{
+						name: tag
+						isUnion: isUnion
+						isOpaque: body.hasBitfields
+						fields: body.fields
+					})
+					return .Some(box CType.Named(tag))
+				}
+				return .Some(box CType.Void)
+			}
+			if tag.Len() > 0 {
+				// Forward reference to struct/union
+				self.RegisterRecord(CRecord{
+					name: tag
+					isUnion: isUnion
+					isOpaque: true
+					fields: []
+				})
+				return .Some(box CType.Named(tag))
+			}
+			return .None
+		}
+
+		// Collect built-in scalar type modifiers (signed/unsigned/short/long/int/char/float/double/void/bool)
+		var isSigned = false
+		var isUnsigned = false
+		var shortCount: I64 = 0
+		var longCount: I64 = 0
+		var hasInt = false
+		var hasChar = false
+		var hasFloat = false
+		var hasDouble = false
+		var hasVoid = false
+		var hasBool = false
+		var matchedAny = false
+
+		for !self.IsEof() {
+			self.SkipQualifiers()
+			match self.Cur().kind {
+				.Ident => {
+					let w = self.Cur().text
+					if w == "signed" {
+						isSigned = true
+						matchedAny = true
+						self.pos += 1
+					} else if w == "unsigned" {
+						isUnsigned = true
+						matchedAny = true
+						self.pos += 1
+					} else if w == "short" {
+						shortCount += 1
+						matchedAny = true
+						self.pos += 1
+					} else if w == "long" {
+						longCount += 1
+						matchedAny = true
+						self.pos += 1
+					} else if w == "int" {
+						hasInt = true
+						matchedAny = true
+						self.pos += 1
+					} else if w == "char" {
+						hasChar = true
+						matchedAny = true
+						self.pos += 1
+					} else if w == "float" {
+						hasFloat = true
+						matchedAny = true
+						self.pos += 1
+					} else if w == "double" {
+						hasDouble = true
+						matchedAny = true
+						self.pos += 1
+					} else if w == "void" {
+						hasVoid = true
+						matchedAny = true
+						self.pos += 1
+					} else if w == "bool" || w == "_Bool" {
+						hasBool = true
+						matchedAny = true
+						self.pos += 1
+					} else {
+						break
+					}
+				}
+				_ => break
+			}
+		}
+
+		if matchedAny {
+			if hasVoid {
+				return .Some(box CType.Void)
+			}
+			if hasBool {
+				return .Some(box CType.Bool)
+			}
+			if hasFloat {
+				return .Some(box CType.Float)
+			}
+			if hasDouble {
+				if longCount >= 1 {
+					return .Some(box CType.LongDouble)
+				}
+				return .Some(box CType.Double)
+			}
+			if hasChar {
+				if isUnsigned {
+					return .Some(box CType.UChar)
+				}
+				if isSigned {
+					return .Some(box CType.SChar)
+				}
+				return .Some(box CType.Char)
+			}
+			if shortCount > 0 {
+				return .Some(if isUnsigned {
+					box CType.UShort
+				} else {
+					box CType.Short
+				})
+			}
+			if longCount >= 2 {
+				return .Some(if isUnsigned {
+					box CType.ULongLong
+				} else {
+					box CType.LongLong
+				})
+			}
+			if longCount == 1 {
+				return .Some(if isUnsigned {
+					box CType.ULong
+				} else {
+					box CType.Long
+				})
+			}
+			if hasInt || isSigned || isUnsigned {
+				return .Some(if isUnsigned {
+					box CType.UInt
+				} else {
+					box CType.Int
+				})
+			}
+		}
+
+		// Named typedef / scalar alias
+		match self.Cur().kind {
+			.Ident => {
+				let name = self.Advance().text
+				return .Some(ParseNamedScalarOrType(name))
+			}
+			_ => .None
+		}
+	}
+
+	fun ParsePointers(var self, base: ^CType) -> ^CType {
+		var ty = base
+		for !self.IsEof() {
+			self.SkipQualifiers()
+			if self.ExpectSym("*") {
+				ty = box CType.Pointer(ty)
+			} else {
+				break
+			}
+		}
+		self.SkipQualifiers()
+		ty
+	}
+
+	fun ParseArraySuffixes(var self, elemTy: ^CType) -> ^CType {
+		let dims: List[I64] = []
+		for self.IsSym("[") {
+			self.pos += 1
+			if self.IsSym("]") {
+				self.pos += 1
+				dims.Push(0)
+			} else {
+				let dimRes = self.ParseAndEvalExprRaw("]", "")
+				match dimRes.value {
+					.Some(v) => dims.Push(v)
+					.None => {
+						if self.semanticErr.Len() == 0 {
+							self.semanticErr = "array dimension is not a valid integer constant expression: " + dimRes.raw
+						}
+						dims.Push(0)
+					}
+				}
+				_ = self.ExpectSym("]")
+			}
+		}
+		var ty = elemTy
+		var i = dims.Len() - 1
+		for i >= 0 {
+			ty = box CType.Array(ty, dims[i])
+			i -= 1
+		}
+		ty
+	}
+
+	fun ParseEnumBody(var self) -> List[CEnumItem] {
+		let items: List[CEnumItem] = []
+		if !self.ExpectSym("{") {
+			return items
+		}
+		var nextVal: I64 = 0
+		var nextUnsigned = false
+		var nextU64 = false
+		var havePrev = false
+		var prevName = ""
+		for !self.IsEof() && !self.IsSym("}") {
+			self.SkipQualifiers()
+			if self.IsSym("}") {
+				break
+			}
+			match self.Cur().kind {
+				.Ident => {
+					let itemName = self.Advance().text
+					self.SkipQualifiers()
+					if self.ExpectSym("=") {
+						havePrev = false
+						let er = self.ParseAndEvalExprRaw(",", "}")
+						match er.value {
+							.Some(v) => {
+								let hugeUnsigned = HasHugeUnsignedLiteral(er.raw)
+								nextVal = v
+								nextUnsigned = HasUnsignedMarker(er.raw) || hugeUnsigned
+								nextU64 = HasUnsigned64Marker(er.raw) || hugeUnsigned
+							}
+							.None => {
+								if self.semanticErr.Len() == 0 {
+									let what = if HasOverflowingIntLiteral(er.raw) {
+										"overflows 64-bit integer range"
+									} else {
+										"is not a valid integer constant expression"
+									}
+									self.semanticErr = "enum constant `" + itemName + "` " + what + ": " + er.raw
+								}
+								nextVal = 0
+								nextUnsigned = false
+								nextU64 = false
+							}
+						}
+					} else if havePrev {
+						let alreadyMax = (nextUnsigned && nextVal == -1) || nextVal == 9223372036854775807
+						if alreadyMax {
+							if self.semanticErr.Len() == 0 {
+								self.semanticErr = "enum constant `" + itemName +
+									"` overflows 64-bit integer range after `" + prevName + "`"
+							}
+							nextVal = 0
+						} else {
+							nextVal += 1
+						}
+					}
+					items.Push(CEnumItem{
+						name: itemName
+						value: nextVal
+						isUnsigned: nextUnsigned
+						isU64: nextU64
+					})
+					self.constMap.Set(itemName, nextVal)
+					havePrev = true
+					prevName = itemName
+					_ = self.ExpectSym(",")
+				}
+				_ => {
+					self.pos += 1
+				}
+			}
+		}
+		_ = self.ExpectSym("}")
+		items
+	}
+
+	fun ParseParamList(var self) -> ParamListResult {
+		let params: List[CParam] = []
+		var isVariadic = false
+		if !self.ExpectSym("(") {
+			return ParamListResult{ params: params; isVariadic: false }
+		}
+		self.SkipQualifiers()
+		if self.IsSym(")") {
+			self.pos += 1
+			return ParamListResult{ params: params; isVariadic: false }
+		}
+		// Special case `(void)`
+		if self.IsIdent("void") && self.Peek(1).text == ")" {
+			self.pos += 2
+			return ParamListResult{ params: params; isVariadic: false }
+		}
+		for !self.IsEof() && !self.IsSym(")") {
+			self.SkipQualifiers()
+			if self.IsSym("...") {
+				isVariadic = true
+				self.pos += 1
+				_ = self.ExpectSym(",")
+				continue
+			}
+			let baseOpt = self.ParseBaseType()
+			let baseTy = match baseOpt {
+				.Some(t) => t
+				.None => {
+					// Skip malformed token
+					self.pos += 1
+					continue
+				}
+			}
+			let ptrTy = self.ParsePointers(baseTy)
+			// Check for function pointer parameter (including nested, multi-level, and array forms).
+			if self.IsFuncPtrParenStart() {
+				let fp = self.ParseFuncPtrDeclarator(ptrTy, 0)
+				params.Push(CParam{ name: fp.name; ty: fp.ty })
+			} else {
+				var pName = ""
+				match self.Cur().kind {
+					.Ident => {
+						pName = self.Advance().text
+					}
+					_ => {}
+				}
+				var finalTy = ptrTy
+				// Array parameter decays to pointer in C
+				if self.IsSym("[") {
+					for self.IsSym("[") {
+						self.SkipBalanced("[", "]")
+					}
+					finalTy = box CType.Pointer(ptrTy)
+				}
+				params.Push(CParam{ name: pName; ty: finalTy })
+			}
+			self.SkipQualifiers()
+			if !self.ExpectSym(",") {
+				break
+			}
+		}
+		_ = self.ExpectSym(")")
+		ParamListResult{ params: params; isVariadic: isVariadic }
+	}
+}

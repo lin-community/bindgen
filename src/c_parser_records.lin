@@ -1,0 +1,306 @@
+//! C struct/union record body and typedef parsers.
+
+import std.strings
+
+def CParser {
+	fun ParseRecordBody(var self) -> ParsedRecordBody {
+		let fields: List[CField] = []
+		var hasBitfields = false
+		if !self.ExpectSym("{") {
+			return ParsedRecordBody{ fields: fields; hasBitfields: false }
+		}
+		for !self.IsEof() && !self.IsSym("}") {
+			self.SkipQualifiers()
+			if self.IsSym("}") {
+				break
+			}
+			if self.IsSym(";") {
+				self.pos += 1
+				continue
+			}
+			// Anonymous inline struct/union: model as a synthetic nested record plus a field
+			// so that layout/overlap semantics are preserved instead of flattening fields.
+			if (self.IsIdent("struct") || self.IsIdent("union")) && self.Peek(1).text == "{" {
+				let nestedIsUnion = self.Cur().text == "union"
+				self.pos += 1
+				let nested = self.ParseRecordBody()
+				if nested.hasBitfields {
+					// A nested record with bitfields makes the enclosing layout unpredictable too.
+					hasBitfields = true
+				}
+				var anonName = "__anon_" + self.ir.records.Len().ToString()
+				for self.recordIndex.Has(anonName) {
+					anonName = anonName + "_"
+				}
+				self.RegisterRecord(CRecord{
+					name: anonName
+					isUnion: nestedIsUnion
+					isOpaque: nested.hasBitfields
+					fields: nested.fields
+				})
+				let innerBase = box CType.Named(anonName)
+				if self.IsSym(";") {
+					self.pos += 1
+					var fieldName = "anon" + fields.Len().ToString()
+					var stillDup = true
+					for stillDup {
+						stillDup = false
+						for existing in fields {
+							if existing.name == fieldName {
+								stillDup = true
+								break
+							}
+						}
+						if stillDup {
+							fieldName = fieldName + "_"
+						}
+					}
+					fields.Push(CField{ name: fieldName; ty: innerBase })
+					continue
+				}
+				// Named inline anonymous struct/union declarators: `struct { int a; } x, *y, arr[4];`
+				for !self.IsEof() && !self.IsSym(";") && !self.IsSym("}") {
+					let ptrTy = self.ParsePointers(innerBase)
+					var fName = ""
+					match self.Cur().kind {
+						.Ident => {
+							fName = self.Advance().text
+						}
+						_ => {}
+					}
+					let arrTy = self.ParseArraySuffixes(ptrTy)
+					var isBitfield = false
+					if self.ExpectSym(":") {
+						_ = self.ParseAndEvalExpr(",", ";")
+						isBitfield = true
+						hasBitfields = true
+					}
+					if fName.Len() > 0 && !isBitfield {
+						fields.Push(CField{ name: fName; ty: arrTy })
+					}
+					self.SkipQualifiers()
+					if !self.ExpectSym(",") {
+						break
+					}
+				}
+				_ = self.ExpectSym(";")
+				continue
+			}
+			let baseOpt = self.ParseBaseType()
+			let baseTy = match baseOpt {
+				.Some(t) => t
+				.None => {
+					self.SkipToStatementEnd()
+					continue
+				}
+			}
+			// Support comma-separated declarators: `unsigned char r, g, b, a;`
+			for !self.IsEof() && !self.IsSym(";") && !self.IsSym("}") {
+				let ptrTy = self.ParsePointers(baseTy)
+				if self.IsFuncPtrParenStart() {
+					let fp = self.ParseFuncPtrDeclarator(ptrTy, 0)
+					if fp.name.Len() > 0 {
+						fields.Push(CField{ name: fp.name; ty: fp.ty })
+					}
+				} else {
+					var fName = ""
+					match self.Cur().kind {
+						.Ident => {
+							fName = self.Advance().text
+						}
+						_ => {}
+					}
+					let arrTy = self.ParseArraySuffixes(ptrTy)
+					// Bitfields have implementation-defined layout; mark the record unsupported.
+					if self.ExpectSym(":") {
+						_ = self.ParseAndEvalExpr(",", ";")
+						hasBitfields = true
+					} else if fName.Len() > 0 {
+						fields.Push(CField{ name: fName; ty: arrTy })
+					}
+				}
+				self.SkipQualifiers()
+				if !self.ExpectSym(",") {
+					break
+				}
+			}
+			_ = self.ExpectSym(";")
+		}
+		_ = self.ExpectSym("}")
+		ParsedRecordBody{ fields: fields; hasBitfields: hasBitfields }
+	}
+
+	fun ParseTypedef(var self) {
+		self.pos += 1 // 'typedef'
+		self.SkipQualifiers()
+
+		// `typedef enum [Tag] { ... } Alias;`
+		if self.IsIdent("enum") {
+			self.pos += 1
+			self.SkipQualifiers()
+			var tag = ""
+			match self.Cur().kind {
+				.Ident => {
+					tag = self.Advance().text
+				}
+				_ => {}
+			}
+			if self.IsSym("{") {
+				let items = self.ParseEnumBody()
+				self.SkipQualifiers()
+				var alias = ""
+				match self.Cur().kind {
+					.Ident => {
+						alias = self.Advance().text
+					}
+					_ => {}
+				}
+				self.SkipTrailingAttrs()
+				_ = self.ExpectSym(";")
+				let primary = if alias.Len() > 0 { alias } else { tag }
+				self.ir.enums.Push(CEnum{ name: primary; items: items })
+				if tag.Len() > 0 && alias.Len() > 0 && tag != alias {
+					self.ir.typedefs.Push(CTypedef{ name: tag; target: box CType.Named(alias) })
+				}
+				return
+			}
+			// `typedef enum Tag Alias;`
+			var alias = ""
+			match self.Cur().kind {
+				.Ident => {
+					alias = self.Advance().text
+				}
+				_ => {}
+			}
+			self.SkipTrailingAttrs()
+			_ = self.ExpectSym(";")
+			if alias.Len() > 0 && tag.Len() > 0 && alias != tag {
+				self.ir.typedefs.Push(CTypedef{ name: alias; target: box CType.Named(tag) })
+			}
+			return
+		}
+
+		// `typedef struct|union [Tag] [{ ... }] [*] Alias;`
+		if self.IsIdent("struct") || self.IsIdent("union") {
+			let isUnion = self.Advance().text == "union"
+			self.SkipQualifiers()
+			var tag = ""
+			match self.Cur().kind {
+				.Ident => {
+					tag = self.Advance().text
+				}
+				_ => {}
+			}
+			if self.IsSym("{") {
+				let body = self.ParseRecordBody()
+				let fields = body.fields
+				self.SkipQualifiers()
+				let ptrTy = self.ParsePointers(box CType.Named(tag))
+				var alias = ""
+				match self.Cur().kind {
+					.Ident => {
+						alias = self.Advance().text
+					}
+					_ => {}
+				}
+				self.SkipTrailingAttrs()
+				_ = self.ExpectSym(";")
+				let isPtrAlias = match *ptrTy {
+					.Pointer(_) => true
+					_ => false
+				}
+				if isPtrAlias && alias.Len() > 0 {
+					let recName = if tag.Len() > 0 { tag } else { alias + "_s" }
+					self.RegisterRecord(CRecord{
+						name: recName
+						isUnion: isUnion
+						isOpaque: body.hasBitfields
+						fields: fields
+					})
+					self.ir.typedefs.Push(CTypedef{ name: alias; target: box CType.Pointer(box CType.Named(recName)) })
+				} else {
+					let recName = if alias.Len() > 0 { alias } else { tag }
+					self.RegisterRecord(CRecord{
+						name: recName
+						isUnion: isUnion
+						isOpaque: body.hasBitfields
+						fields: fields
+					})
+					if tag.Len() > 0 && alias.Len() > 0 && tag != alias {
+						self.ir.typedefs.Push(CTypedef{ name: tag; target: box CType.Named(alias) })
+					}
+				}
+				return
+			}
+			// Forward / opaque typedef: `typedef struct Foo Foo;` or `typedef struct Foo *FooPtr;`
+			let baseRec = box CType.Named(tag)
+			let targetTy = self.ParsePointers(baseRec)
+			var alias = ""
+			match self.Cur().kind {
+				.Ident => {
+					alias = self.Advance().text
+				}
+				_ => {}
+			}
+			self.SkipTrailingAttrs()
+			_ = self.ExpectSym(";")
+			let isPtrAlias = match *targetTy {
+				.Pointer(_) => true
+				_ => false
+			}
+			if tag.Len() > 0 {
+				self.RegisterRecord(CRecord{
+					name: tag
+					isUnion: isUnion
+					isOpaque: true
+					fields: []
+				})
+			}
+			if alias.Len() > 0 {
+				if isPtrAlias {
+					self.ir.typedefs.Push(CTypedef{ name: alias; target: targetTy })
+				} else if alias != tag {
+					self.ir.typedefs.Push(CTypedef{ name: alias; target: baseRec })
+				}
+			}
+			return
+		}
+
+		// Regular typedef or function-pointer typedef
+		let baseOpt = self.ParseBaseType()
+		let baseTy = match baseOpt {
+			.Some(t) => t
+			.None => {
+				self.SkipToStatementEnd()
+				return
+			}
+		}
+		let ptrTy = self.ParsePointers(baseTy)
+
+		// Function pointer typedef (including nested, multi-level, and array forms).
+		if self.IsFuncPtrParenStart() {
+			let fp = self.ParseFuncPtrDeclarator(ptrTy, 0)
+			_ = self.ExpectSym(";")
+			if fp.name.Len() > 0 {
+				self.ir.typedefs.Push(CTypedef{ name: fp.name; target: fp.ty })
+				self.typedefMap.Set(fp.name, fp.ty)
+			}
+			return
+		}
+
+		var alias = ""
+		match self.Cur().kind {
+			.Ident => {
+				alias = self.Advance().text
+			}
+			_ => {}
+		}
+		let fullTy = self.ParseArraySuffixes(ptrTy)
+		self.SkipTrailingAttrs()
+		_ = self.ExpectSym(";")
+		if alias.Len() > 0 {
+			self.ir.typedefs.Push(CTypedef{ name: alias; target: fullTy })
+			self.typedefMap.Set(alias, fullTy)
+		}
+	}
+}

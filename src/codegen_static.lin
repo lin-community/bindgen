@@ -427,7 +427,7 @@ pub fun GenerateStatic(ir: HeaderIr, cfg: BindgenConfig) -> String {
 
 		let params = BuildFuncParams(fn, knownTypes, cfg)
 		let retStr = MapCType(*fn.ret, true, knownTypes)
-		let sigSb = StringBuilder.New()
+		let sigSb = StringBuilder.WithCapacity(96)
 		sigSb.Append("pub fun ")
 		sigSb.Append(linName)
 		sigSb.Append("(")

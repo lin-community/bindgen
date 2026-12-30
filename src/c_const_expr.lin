@@ -1,0 +1,323 @@
+//! C integer constant expression evaluator for enums, array bounds, and bitfields.
+
+import std.strings
+
+// --- Constant Expression Evaluator ---
+
+struct ConstExprParser {
+	src: String
+	pos: I64
+	consts: Map[String, I64]
+	ok: Bool
+}
+
+def ConstExprParser {
+	fun SkipWS(var self) {
+		for self.pos < self.src.Len() {
+			let b = self.src.ByteAt(self.pos)
+			if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+				self.pos += 1
+			} else {
+				break
+			}
+		}
+	}
+
+	fun Peek(self) -> ?U8 {
+		self.src.GetByte(self.pos)
+	}
+
+	fun Match2(var self, a: U8, b: U8) -> Bool {
+		self.SkipWS()
+		if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos) == a && self.src.ByteAt(self.pos + 1) == b {
+			self.pos += 2
+			return true
+		}
+		false
+	}
+
+	fun Match1(var self, a: U8) -> Bool {
+		self.SkipWS()
+		if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == a {
+			self.pos += 1
+			return true
+		}
+		false
+	}
+
+	fun ParseBitOr(var self) -> I64 {
+		var lhs = self.ParseBitXor()
+		for self.ok {
+			self.SkipWS()
+			if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'|' {
+				if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'|' {
+					break
+				}
+				self.pos += 1
+				let rhs = self.ParseBitXor()
+				lhs = lhs | rhs
+			} else {
+				break
+			}
+		}
+		lhs
+	}
+
+	fun ParseBitXor(var self) -> I64 {
+		var lhs = self.ParseBitAnd()
+		for self.ok && self.Match1(b'^') {
+			let rhs = self.ParseBitAnd()
+			lhs = lhs ^ rhs
+		}
+		lhs
+	}
+
+	fun ParseBitAnd(var self) -> I64 {
+		var lhs = self.ParseShift()
+		for self.ok {
+			self.SkipWS()
+			if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'&' {
+				if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'&' {
+					break
+				}
+				self.pos += 1
+				let rhs = self.ParseShift()
+				lhs = lhs & rhs
+			} else {
+				break
+			}
+		}
+		lhs
+	}
+
+	fun ParseShift(var self) -> I64 {
+		var lhs = self.ParseAdd()
+		for self.ok {
+			if self.Match2(b'<', b'<') {
+				let rhs = self.ParseAdd()
+				lhs = ((lhs as U64) << ((rhs & 63) as U64)) as I64
+			} else if self.Match2(b'>', b'>') {
+				let rhs = self.ParseAdd()
+				lhs = lhs >> (rhs & 63)
+			} else {
+				break
+			}
+		}
+		lhs
+	}
+
+	fun ParseAdd(var self) -> I64 {
+		var lhs = self.ParseMul()
+		for self.ok {
+			if self.Match1(b'+') {
+				lhs = lhs + self.ParseMul()
+			} else if self.Match1(b'-') {
+				lhs = lhs - self.ParseMul()
+			} else {
+				break
+			}
+		}
+		lhs
+	}
+
+	fun ParseMul(var self) -> I64 {
+		var lhs = self.ParseUnary()
+		for self.ok {
+			if self.Match1(b'*') {
+				lhs = lhs * self.ParseUnary()
+			} else if self.Match1(b'/') {
+				let rhs = self.ParseUnary()
+				if rhs == 0 {
+					self.ok = false
+					return 0
+				}
+				lhs = lhs / rhs
+			} else if self.Match1(b'%') {
+				let rhs = self.ParseUnary()
+				if rhs == 0 {
+					self.ok = false
+					return 0
+				}
+				lhs = lhs % rhs
+			} else {
+				break
+			}
+		}
+		lhs
+	}
+
+	fun IsCastLookahead(self) -> Bool {
+		// Checks whether `(ident ...)` at self.pos is a C scalar cast like `(int)x` or `(Uint32)0x20u`.
+		if self.pos >= self.src.Len() || self.src.ByteAt(self.pos) != b'(' {
+			return false
+		}
+		var i = self.pos + 1
+		let n = self.src.Len()
+		for i < n && (self.src.ByteAt(i) == b' ' || self.src.ByteAt(i) == b'\t') {
+			i += 1
+		}
+		if i >= n || !IsIdentStart(self.src.ByteAt(i)) {
+			return false
+		}
+		var wordCount: I64 = 0
+		var firstWord = ""
+		for i < n {
+			for i < n && (self.src.ByteAt(i) == b' ' || self.src.ByteAt(i) == b'\t') {
+				i += 1
+			}
+			if i < n && self.src.ByteAt(i) == b')' {
+				i += 1
+				break
+			}
+			if i < n && IsIdentStart(self.src.ByteAt(i)) {
+				let s = i
+				for i < n && IsIdentCont(self.src.ByteAt(i)) {
+					i += 1
+				}
+				if wordCount == 0 {
+					firstWord = self.src[s..i]
+				}
+				wordCount += 1
+			} else {
+				return false
+			}
+		}
+		if wordCount == 0 {
+			return false
+		}
+		// After ')', a cast must be followed by an operand start (digit, ident, '(', '-', '~', '+', '\'')
+		for i < n && (self.src.ByteAt(i) == b' ' || self.src.ByteAt(i) == b'\t') {
+			i += 1
+		}
+		if i >= n {
+			return false
+		}
+		let next = self.src.ByteAt(i)
+		let isOperand = IsDigit(next) || IsIdentStart(next) || next == b'(' || next == b'-' || next == b'~' ||
+			next == b'+' || next == b'\''
+		if !isOperand {
+			return false
+		}
+		// Avoid misclassifying `(KNOWN_CONST)` as a cast
+		if wordCount == 1 && self.consts.Has(firstWord) {
+			return false
+		}
+		true
+	}
+
+	fun ParseUnary(var self) -> I64 {
+		self.SkipWS()
+		if self.IsCastLookahead() {
+			// Skip `(type)`
+			self.pos += 1
+			for self.pos < self.src.Len() && self.src.ByteAt(self.pos) != b')' {
+				self.pos += 1
+			}
+			if self.pos < self.src.Len() {
+				self.pos += 1
+			}
+			return self.ParseUnary()
+		}
+		if self.Match1(b'+') {
+			return self.ParseUnary()
+		}
+		if self.Match1(b'-') {
+			return 0 - self.ParseUnary()
+		}
+		if self.Match1(b'~') {
+			return ~self.ParseUnary()
+		}
+		if self.Match1(b'!') {
+			let v = self.ParseUnary()
+			return if v == 0 { 1 } else { 0 }
+		}
+		self.ParsePrimary()
+	}
+
+	fun ParsePrimary(var self) -> I64 {
+		self.SkipWS()
+		if self.Match1(b'(') {
+			let v = self.ParseBitOr()
+			if !self.Match1(b')') {
+				self.ok = false
+			}
+			return v
+		}
+		match self.Peek() {
+			.None => {
+				self.ok = false
+				0
+			}
+			.Some(b) => {
+				if b == b'\'' {
+					self.pos += 1
+					if self.pos >= self.src.Len() {
+						self.ok = false
+						return 0
+					}
+					var ch: I64 = 0
+					if self.src.ByteAt(self.pos) == b'\\' && self.pos + 1 < self.src.Len() {
+						self.pos += 1
+						ch = ParseCEscape(self.src, var self.pos)
+					} else {
+						ch = self.src.ByteAt(self.pos) as I64
+						self.pos += 1
+					}
+					if !self.Match1(b'\'') {
+						self.ok = false
+					}
+					return ch
+				}
+				if IsDigit(b) {
+					let start = self.pos
+					for self.pos < self.src.Len() {
+						let c = self.src.ByteAt(self.pos)
+						if IsIdentCont(c) || c == b'\'' {
+							self.pos += 1
+						} else {
+							break
+						}
+					}
+					let lit = self.src[start..self.pos]
+					match ParseCIntLiteral(lit) {
+						.Some(v) => v
+						.None => {
+							self.ok = false
+							0
+						}
+					}
+				} else if IsIdentStart(b) {
+					let start = self.pos
+					for self.pos < self.src.Len() && IsIdentCont(self.src.ByteAt(self.pos)) {
+						self.pos += 1
+					}
+					let name = self.src[start..self.pos]
+					if let .Some(v) = self.consts.Get(name) {
+						return v
+					}
+					self.ok = false
+					0
+				} else {
+					self.ok = false
+					0
+				}
+			}
+		}
+	}
+}
+
+/// Evaluates a C integer constant expression using `consts` for identifier lookup.
+pub fun EvalCConstExpr(expr: String, consts: Map[String, I64]) -> ?I64 {
+	var p = ConstExprParser{
+		src: expr
+		pos: 0
+		consts: consts
+		ok: true
+	}
+	let v = p.ParseBitOr()
+	p.SkipWS()
+	if !p.ok || p.pos != expr.Len() {
+		return .None
+	}
+	.Some(v)
+}
