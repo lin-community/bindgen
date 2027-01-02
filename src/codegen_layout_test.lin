@@ -164,12 +164,12 @@ struct LoaderProbeApi {
 
 unsafe var gLoaderProbeApi: ?^LoaderProbeApi = .None
 unsafe var gLoaderProbeRetired: List[I64] = []
-let gLoaderProbeLock: Channel[Bool] = Channel[Bool].New(1)
-let gLoaderProbeRelease: Channel[Bool] = Channel[Bool].New(1)
+let gLoaderProbeLock: Channel[Unit] = Channel[Unit].New(1)
+let gLoaderProbeRelease: Channel[Unit] = Channel[Unit].New(1)
 
 fun LoaderProbeAcquire() {
 	for true {
-		match gLoaderProbeLock.TrySend(true) {
+		match gLoaderProbeLock.TrySend(.()) {
 			.Ok => {
 				return
 			}
@@ -185,7 +185,7 @@ fun LoaderProbeAcquire() {
 
 fun LoaderProbeUnlock() {
 	_ = <-gLoaderProbeLock
-	_ = gLoaderProbeRelease.TrySend(true)
+	_ = gLoaderProbeRelease.TrySend(.())
 }
 
 fun LoaderProbeReset() {
@@ -312,8 +312,8 @@ fun TestDynamicLoaderTemplateSafetyAndProbeSemantics(t: ^testing.Test) {
 	t.Assert(!out.Contains("DynClose(old.handle)"))
 	t.Assert(out.Contains("gRetiredHandles.Push(handle)"))
 	// Channel semaphore serializes all public loader state access.
-	t.Assert(out.Contains("let gLoadLock: Channel[Bool] = Channel[Bool].New(1)"))
-	t.Assert(out.Contains("let gLoadReleaseSignal: Channel[Bool] = Channel[Bool].New(1)"))
+	t.Assert(out.Contains("let gLoadLock: Channel[Unit] = Channel[Unit].New(1)"))
+	t.Assert(out.Contains("let gLoadReleaseSignal: Channel[Unit] = Channel[Unit].New(1)"))
 	t.Assert(out.Contains("pub fun LoadApi(overridePath: String) -> ^Api ! LoadError {\n\tAcquireLoadLock()"))
 	t.Assert(out.Contains("pub fun LoadLibraryFrom(path: String) -> Unit ! LoadError {\n\tAcquireLoadLock()"))
 	t.Assert(out.Contains("pub fun IsAvailable() -> Bool {\n\tAcquireLoadLock()"))

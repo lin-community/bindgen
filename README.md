@@ -12,7 +12,7 @@ Pure-Lin C header to Lin FFI binding generator with both a reusable library API 
 
 ```toml
 [dependencies]
-"lin-community/bindgen" = "0.1.6"
+"lin-community/bindgen" = "0.1.9"
 ```
 
 ## Features

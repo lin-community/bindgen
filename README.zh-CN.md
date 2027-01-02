@@ -14,7 +14,7 @@
 
 ```toml
 [dependencies]
-"lin-community/bindgen" = "0.1.6"
+"lin-community/bindgen" = "0.1.9"
 ```
 
 ## 特性
